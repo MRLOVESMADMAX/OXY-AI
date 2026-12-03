@@ -1,0 +1,101 @@
+{
+  "entities": {
+    "Conversation": {
+      "title": "Conversation",
+      "description": "A cloud-synced chat thread between the user and OXY 4.1.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "title": { "type": "string", "description": "Conversation title (1-160 chars)." },
+        "personaId": { "type": "string", "description": "Active agent persona identifier." },
+        "pinned": { "type": "boolean", "description": "Whether the conversation is pinned to the top." },
+        "lastMessagePreview": { "type": "string", "description": "Short preview snippet of the latest message." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp updated via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "title", "personaId", "pinned", "lastMessagePreview", "createdAt", "updatedAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "A user or assistant message inside a conversation, including optional agent trace steps and web sources.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "role": { "type": "string", "enum": ["user", "assistant"], "description": "Sender role." },
+        "content": { "type": "string", "description": "Markdown message body (1-50000 chars)." },
+        "toolMode": { "type": "string", "description": "Tool mode active when message was created." },
+        "engineUsed": { "type": "string", "description": "Engine/model identifier used for generation." },
+        "attachmentSummary": { "type": "string", "description": "Optional summary of attached image or code/text file." },
+        "traceSteps": { "type": "array", "description": "Optional list of agent reasoning and tool execution step maps (max 20)." },
+        "sources": { "type": "array", "description": "Optional list of cited web/GitHub source maps (max 20)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "role", "content", "toolMode", "engineUsed", "createdAt"]
+    },
+    "AgentPersona": {
+      "title": "AgentPersona",
+      "description": "Custom user-authored OXY 4.1 agent persona with system instructions.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "name": { "type": "string", "description": "Persona display name (1-80 chars)." },
+        "tagline": { "type": "string", "description": "Short description (0-160 chars)." },
+        "systemPrompt": { "type": "string", "description": "System instruction prompt (1-4000 chars)." },
+        "defaultToolMode": { "type": "string", "enum": ["AUTO", "SEARCH", "LINK", "GITHUB", "IMAGE"], "description": "Default tool mode." },
+        "accentColorKey": { "type": "string", "enum": ["CYAN", "TEAL", "INDIGO", "AMBER"], "description": "Accent color token key." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "name", "tagline", "systemPrompt", "defaultToolMode", "accentColorKey", "createdAt", "updatedAt"]
+    },
+    "PromptTemplate": {
+      "title": "PromptTemplate",
+      "description": "Reusable prompt template saved by the user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "title": { "type": "string", "description": "Template title (1-100 chars)." },
+        "category": { "type": "string", "description": "Category label (1-40 chars)." },
+        "promptText": { "type": "string", "description": "Template prompt content (1-4000 chars)." },
+        "recommendedTool": { "type": "string", "enum": ["AUTO", "SEARCH", "LINK", "GITHUB", "IMAGE"], "description": "Recommended tool mode." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "title", "category", "promptText", "recommendedTool", "createdAt"]
+    },
+    "MemoryFact": {
+      "title": "MemoryFact",
+      "description": "Persistent memory fact injected into OXY 4.1 agent context across chats.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "fact": { "type": "string", "description": "Fact statement (1-500 chars)." },
+        "category": { "type": "string", "description": "Memory category (1-40 chars)." },
+        "enabled": { "type": "boolean", "description": "Whether this memory is actively injected into prompts." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "fact", "category", "enabled", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "User's cloud-synced chat conversations."
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Messages belonging to a specific conversation."
+    },
+    "/users/{userId}/personas/{personaId}": {
+      "schema": { "$ref": "#/entities/AgentPersona" },
+      "description": "User-created custom agent personas."
+    },
+    "/users/{userId}/templates/{templateId}": {
+      "schema": { "$ref": "#/entities/PromptTemplate" },
+      "description": "User-created reusable prompt templates."
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/MemoryFact" },
+      "description": "User's persistent agent memory facts."
+    }
+  }
+}

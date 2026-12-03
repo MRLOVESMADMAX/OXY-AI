@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_name">OXY 4.1</string>
+    <string name="oxy_tagline">Open-Source AI by MR_GAMING1141</string>
+    <string name="sign_in_google">Continue with Google</string>
+    <string name="continue_as_guest">Continue as Guest</string>
+    <string name="sign_in_subtitle">Open-source local AI with Ollama, Termux llama.cpp, and optional cloud sync.</string>
+    <string name="composer_placeholder">Ask OXY 4.1</string>
+    <string name="new_chat">New chat</string>
+    <string name="agent_studio">Agent Studio</string>
+    <string name="engine_settings">Models &amp; Settings</string>
+    <string name="history_search_placeholder">Search</string>
+    <string name="live_preview">Preview</string>
+    <string name="copy_code">Copy code</string>
+    <string name="share_code">Share</string>
+    <string name="stop_speaking">Stop</string>
+    <string name="listen_aloud">Listen</string>
+    <string name="save_memory">Remember</string>
+    <string name="regenerate">Retry</string>
+    <string name="test_connection">Ping &amp; Scan</string>
+    <string name="sign_out">Sign Out</string>
+</resources>

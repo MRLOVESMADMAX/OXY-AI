@@ -1,0 +1,6 @@
+{
+  "name": "OXY 4.1",
+  "description": "Open-source native Android AI agent with multi-step tool execution, live HTML preview, Hinglish voice workflows, cloud sync, and optional local Ollama server support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

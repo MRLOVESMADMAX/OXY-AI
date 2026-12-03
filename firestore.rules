@@ -1,0 +1,188 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Hardened Global Helpers
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidToolMode(mode) {
+      return mode is string && mode in ['AUTO', 'SEARCH', 'LINK', 'GITHUB', 'IMAGE'];
+    }
+
+    function isValidAccentKey(key) {
+      return key is string && key in ['CYAN', 'TEAL', 'INDIGO', 'AMBER'];
+    }
+
+    // Entity Validation Blueprints (called on both create and update)
+    function isValidConversation(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+             data.personaId is string && data.personaId.size() >= 1 && data.personaId.size() <= 80 &&
+             data.pinned is bool &&
+             data.lastMessagePreview is string && data.lastMessagePreview.size() <= 300 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidMessage(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.role is string && data.role in ['user', 'assistant'] &&
+             data.content is string && data.content.size() >= 1 && data.content.size() <= 50000 &&
+             data.toolMode is string && data.toolMode.size() >= 1 && data.toolMode.size() <= 40 &&
+             data.engineUsed is string && data.engineUsed.size() <= 80 &&
+             (!('attachmentSummary' in data) || data.attachmentSummary == null || (data.attachmentSummary is string && data.attachmentSummary.size() <= 300)) &&
+             (!('traceSteps' in data) || data.traceSteps == null || (data.traceSteps is list && data.traceSteps.size() <= 20 && (data.traceSteps.size() == 0 || data.traceSteps[0] is map))) &&
+             (!('sources' in data) || data.sources == null || (data.sources is list && data.sources.size() <= 20 && (data.sources.size() == 0 || data.sources[0] is map))) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidPersona(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.tagline is string && data.tagline.size() <= 160 &&
+             data.systemPrompt is string && data.systemPrompt.size() >= 1 && data.systemPrompt.size() <= 4000 &&
+             isValidToolMode(data.defaultToolMode) &&
+             isValidAccentKey(data.accentColorKey) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidTemplate(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 40 &&
+             data.promptText is string && data.promptText.size() >= 1 && data.promptText.size() <= 4000 &&
+             isValidToolMode(data.recommendedTool) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidMemory(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.fact is string && data.fact.size() >= 1 && data.fact.size() <= 500 &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 40 &&
+             data.enabled is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    // User-scoped Conversations
+    match /users/{userId}/conversations/{conversationId} {
+      allow list: if isOwner(userId);
+      allow get, delete: if isOwner(userId) && isValidId(conversationId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(conversationId) &&
+                       incoming().keys().hasAll(['userId', 'title', 'personaId', 'pinned', 'lastMessagePreview', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'title', 'personaId', 'pinned', 'lastMessagePreview', 'createdAt', 'updatedAt']) &&
+                       isValidConversation(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(conversationId) &&
+                       isValidConversation(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['title', 'personaId', 'pinned', 'lastMessagePreview', 'updatedAt']);
+
+      // Nested Messages under Conversation
+      match /messages/{messageId} {
+        allow list: if isOwner(userId) && isValidId(conversationId);
+        allow get, delete: if isOwner(userId) && isValidId(conversationId) && isValidId(messageId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(conversationId) &&
+                         isValidId(messageId) &&
+                         incoming().keys().hasAll(['userId', 'role', 'content', 'toolMode', 'engineUsed', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'role', 'content', 'toolMode', 'engineUsed', 'attachmentSummary', 'traceSteps', 'sources', 'createdAt']) &&
+                         isValidMessage(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(conversationId) &&
+                         isValidId(messageId) &&
+                         isValidMessage(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().role == existing().role &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['content', 'engineUsed', 'traceSteps', 'sources']);
+      }
+    }
+
+    // User-scoped Custom Personas
+    match /users/{userId}/personas/{personaId} {
+      allow list: if isOwner(userId);
+      allow get, delete: if isOwner(userId) && isValidId(personaId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(personaId) &&
+                       incoming().keys().hasAll(['userId', 'name', 'tagline', 'systemPrompt', 'defaultToolMode', 'accentColorKey', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'name', 'tagline', 'systemPrompt', 'defaultToolMode', 'accentColorKey', 'createdAt', 'updatedAt']) &&
+                       isValidPersona(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(personaId) &&
+                       isValidPersona(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['name', 'tagline', 'systemPrompt', 'defaultToolMode', 'accentColorKey', 'updatedAt']);
+    }
+
+    // User-scoped Prompt Templates
+    match /users/{userId}/templates/{templateId} {
+      allow list: if isOwner(userId);
+      allow get, delete: if isOwner(userId) && isValidId(templateId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(templateId) &&
+                       incoming().keys().hasAll(['userId', 'title', 'category', 'promptText', 'recommendedTool', 'createdAt']) &&
+                       incoming().keys().hasOnly(['userId', 'title', 'category', 'promptText', 'recommendedTool', 'createdAt']) &&
+                       isValidTemplate(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(templateId) &&
+                       isValidTemplate(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'promptText', 'recommendedTool']);
+    }
+
+    // User-scoped Persistent Agent Memories
+    match /users/{userId}/memories/{memoryId} {
+      allow list: if isOwner(userId);
+      allow get, delete: if isOwner(userId) && isValidId(memoryId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(memoryId) &&
+                       incoming().keys().hasAll(['userId', 'fact', 'category', 'enabled', 'createdAt']) &&
+                       incoming().keys().hasOnly(['userId', 'fact', 'category', 'enabled', 'createdAt']) &&
+                       isValidMemory(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(memoryId) &&
+                       isValidMemory(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['fact', 'category', 'enabled']);
+    }
+  }
+}
