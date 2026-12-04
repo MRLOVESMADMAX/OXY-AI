@@ -6,35 +6,28 @@ OXY 4.1 is a native Kotlin + Jetpack Compose AI assistant built to rival flagshi
 
 ---
 
+## Direct APK Download
+
+1. **GitHub Releases (Easiest on Phone)**: Open the **Releases** section on this repository page and tap **`OXY-4.1-debug.apk`** under **Assets**.
+2. **GitHub Actions Build Artifact**: Open the **Actions** tab -> latest green **Android CI & Release APK** run -> **Artifacts** -> download **`OXY-4.1-APK`**.
+3. **Save Directly to Google Drive from Inside OXY 4.1**: Open **Models & Settings** -> **Backup, APK Export & Storage** -> tap **Save APK to Drive** or **Share APK**.
+
+*(Automated builds run on Java 21 + Android SDK 36.1. Optional release signing: add `KEYSTORE_BASE64`, `STORE_PASSWORD`, and `KEY_PASSWORD` in GitHub Repository Secrets to also attach `OXY-4.1-release.apk`.)*
+
+---
+
 ## Key Capabilities
 
-- **On-Device Offline AI (`.task`)**: Download open-source **OXY 4.1 Local / Feather / Nano / R1** models directly inside the app and run 100% offline via MediaPipe Tasks GenAI (LiteRT) — no internet, no Termux, and no cloud required.
+- **On-Device Offline AI (`.task`)**: Download open-source **OXY 4.1 Local / Feather / R1** models directly inside the app and run 100% offline via MediaPipe Tasks GenAI (LiteRT) — no internet, no Termux, and no cloud required.
 - **Local Server & 16K Editable Context (`.gguf` / Ollama)**: Auto-scan localhost & Wi-Fi LAN for **Ollama**, **Termux `llama-server`**, **LM Studio**, or custom Python servers with editable `2K–32K` context (`16,384` tokens default), temperature, and max output tuning.
 - **Frontier Agent Tools (`SKILL.md` Powered)**:
-  - **Deep Research**: Searches the live web and reads top pages in parallel with cited sources.
+  - **Deep Research**: Searches the live web and reads top 4 domains in parallel with cited sources.
   - **GitHub Repo Explorer**: Inspects repository metadata, file trees, manifests, and READMEs.
   - **Web Link Reader & Vision**: Extracts readable webpage text and analyzes attached images/documents inline.
 - **ChatGPT-Grade UX**:
   - Rich Markdown, syntax-highlighted code blocks, tables, and sandboxed **Live HTML Preview**.
   - Edit & resend any turn, regenerate responses, auto-continue long replies without cutting off mid-sentence, smart follow-up chips, and hands-free voice chat with auto read-aloud.
-  - Charcoal Dark, OLED Pitch-Black, and Crisp Light themes + full JSON workspace backup/restore.
-
----
-
-## Download APK (GitHub Releases)
-
-1. Open the **Releases** tab of this GitHub repository (or **Actions -> Android CI & Release APK**).
-2. Download `OXY-4.1-debug.apk` (or signed `OXY-4.1-release.apk` when signing secrets are configured).
-3. Install on Android 7.0+ (`minSdk 24`).
-
-### Automated GitHub Actions APK Builds
-
-Every push to `main` / `master` or version tag (`v*`) triggers `.github/workflows/android-release.yml` to:
-- Run the full unit & Robolectric test suite (`./gradlew testDebugUnitTest`).
-- Build the downloadable APK artifact (`OXY-4.1-debug.apk`).
-- Automatically publish a GitHub Release with the APK attached when pushing a tag like `git tag v4.1.0 && git push origin v4.1.0` (or manually via **Run workflow**).
-
-*(Optional Release Signing: add `KEYSTORE_BASE64`, `STORE_PASSWORD`, and `KEY_PASSWORD` in GitHub Repository Secrets to also attach a release-signed APK.)*
+  - Charcoal Dark, OLED Pitch-Black, and Crisp Light themes + full JSON workspace backup/restore + direct **Save APK to Drive**.
 
 ---
 
