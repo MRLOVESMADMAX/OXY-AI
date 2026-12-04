@@ -17,7 +17,7 @@ import java.util.Locale
 
 object OxyMediaLoader {
     private const val MAX_IMAGE_DIM = 1280
-    private const val MAX_DOC_BYTES = 24_000
+    private const val MAX_DOC_BYTES = 32_000
 
     suspend fun loadScaledBitmap(context: Context, uri: Uri): Bitmap? = withContext(Dispatchers.IO) {
         runCatching {
@@ -75,6 +75,9 @@ class OxyTtsController(context: Context) {
     private val _speakingMessageId = MutableStateFlow<String?>(null)
     val speakingMessageId: StateFlow<String?> = _speakingMessageId.asStateFlow()
 
+    @Volatile
+    private var pendingOnDone: (() -> Unit)? = null
+
     init {
         tts = TextToSpeech(context.applicationContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
@@ -87,10 +90,15 @@ class OxyTtsController(context: Context) {
                     override fun onStart(utteranceId: String?) {}
                     override fun onDone(utteranceId: String?) {
                         _speakingMessageId.value = null
+                        val cb = pendingOnDone
+                        pendingOnDone = null
+                        cb?.invoke()
                     }
+
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
                         _speakingMessageId.value = null
+                        pendingOnDone = null
                     }
                 })
                 ready = true
@@ -98,25 +106,60 @@ class OxyTtsController(context: Context) {
         }
     }
 
-    fun toggleSpeak(messageId: String, markdownText: String, speechRate: Float = 1.0f) {
-        if (!ready) return
+    fun toggleSpeak(
+        messageId: String,
+        markdownText: String,
+        speechRate: Float = 1.0f,
+        onComplete: (() -> Unit)? = null
+    ) {
+        if (!ready) {
+            onComplete?.invoke()
+            return
+        }
         if (_speakingMessageId.value == messageId) {
             stop()
             return
         }
         val cleanText = stripMarkdownForSpeech(markdownText).take(3500)
-        if (cleanText.isBlank()) return
+        if (cleanText.isBlank()) {
+            onComplete?.invoke()
+            return
+        }
+        pendingOnDone = onComplete
+        tts?.setSpeechRate(speechRate.coerceIn(0.6f, 1.8f))
+        _speakingMessageId.value = messageId
+        tts?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, messageId)
+    }
+
+    fun speakFresh(
+        messageId: String,
+        markdownText: String,
+        speechRate: Float = 1.0f,
+        onComplete: (() -> Unit)? = null
+    ) {
+        if (!ready) {
+            onComplete?.invoke()
+            return
+        }
+        val cleanText = stripMarkdownForSpeech(markdownText).take(3500)
+        if (cleanText.isBlank()) {
+            onComplete?.invoke()
+            return
+        }
+        pendingOnDone = onComplete
         tts?.setSpeechRate(speechRate.coerceIn(0.6f, 1.8f))
         _speakingMessageId.value = messageId
         tts?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, messageId)
     }
 
     fun stop() {
+        pendingOnDone = null
         tts?.stop()
         _speakingMessageId.value = null
     }
 
     fun shutdown() {
+        pendingOnDone = null
         tts?.stop()
         tts?.shutdown()
         tts = null
@@ -125,11 +168,13 @@ class OxyTtsController(context: Context) {
     }
 
     private fun stripMarkdownForSpeech(text: String): String = text
-        .replace(Regex("```[\\s\\S]*?```"), " Code block omitted. ")
+        .replace(Regex("```[\\s\\S]*?```"), " Code block included. ")
+        .replace(Regex("\\|[^\\n]+\\|"), " Table row. ")
         .replace(Regex("`([^`]+)`"), "$1")
         .replace(Regex("\\*\\*([^*]+)\\*\\*"), "$1")
         .replace(Regex("\\*([^*]+)\\*"), "$1")
         .replace(Regex("(?m)^#{1,6}\\s*"), "")
+        .replace(Regex("(?m)^>\\s*"), "")
         .replace(Regex("\\[([^\\]]+)\\]\\([^)]+\\)"), "$1")
         .replace(Regex("https?://\\S+"), "")
         .replace(Regex("\\s+"), " ")

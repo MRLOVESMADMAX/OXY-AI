@@ -29,7 +29,7 @@ service cloud.firestore {
     }
 
     function isValidToolMode(mode) {
-      return mode is string && mode in ['AUTO', 'SEARCH', 'LINK', 'GITHUB', 'IMAGE'];
+      return mode is string && mode in ['AUTO', 'SEARCH', 'DEEP_RESEARCH', 'LINK', 'GITHUB', 'IMAGE'];
     }
 
     function isValidAccentKey(key) {

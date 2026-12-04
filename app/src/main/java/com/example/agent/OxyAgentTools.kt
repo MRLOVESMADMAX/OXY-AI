@@ -6,6 +6,9 @@ import com.example.data.model.CitedSource
 import com.example.data.model.OxyToolMode
 import com.example.data.model.TraceStepStatus
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
@@ -36,6 +39,28 @@ class OxyAgentTools(
         "weather", "score", "release", "trending", "who is", "what happened"
     )
 
+    fun resolveEffectiveMode(
+        prompt: String,
+        requestedMode: OxyToolMode,
+        hasImage: Boolean,
+        attachedDocument: AttachedDocument?
+    ): OxyToolMode {
+        val detectedUrl = urlRegex.find(prompt)?.value?.trimEnd('.', ',', ')', ';')
+        val isGitHubUrl = detectedUrl != null && githubRegex.containsMatchIn(detectedUrl)
+        val wantsSearch = requestedMode == OxyToolMode.SEARCH ||
+            (requestedMode == OxyToolMode.AUTO && detectedUrl == null && !hasImage && attachedDocument == null &&
+                searchKeywords.any { prompt.lowercase().contains(it) })
+
+        return when {
+            requestedMode == OxyToolMode.DEEP_RESEARCH -> OxyToolMode.DEEP_RESEARCH
+            requestedMode == OxyToolMode.GITHUB || (requestedMode == OxyToolMode.AUTO && isGitHubUrl) -> OxyToolMode.GITHUB
+            requestedMode == OxyToolMode.LINK || (requestedMode == OxyToolMode.AUTO && detectedUrl != null && !isGitHubUrl) -> OxyToolMode.LINK
+            wantsSearch -> OxyToolMode.SEARCH
+            requestedMode == OxyToolMode.IMAGE || hasImage -> OxyToolMode.IMAGE
+            else -> OxyToolMode.AUTO
+        }
+    }
+
     suspend fun executeTools(
         prompt: String,
         requestedMode: OxyToolMode,
@@ -44,23 +69,11 @@ class OxyAgentTools(
         onTraceUpdate: suspend (AgentTraceStep) -> Unit
     ): ToolExecutionResult = withContext(Dispatchers.IO) {
         val detectedUrl = urlRegex.find(prompt)?.value?.trimEnd('.', ',', ')', ';')
-        val isGitHubUrl = detectedUrl != null && githubRegex.containsMatchIn(detectedUrl)
-        val wantsSearch = requestedMode == OxyToolMode.SEARCH ||
-            (requestedMode == OxyToolMode.AUTO && detectedUrl == null && !hasImage && attachedDocument == null &&
-                searchKeywords.any { prompt.lowercase().contains(it) })
-
-        val effectiveMode = when {
-            requestedMode == OxyToolMode.GITHUB || (requestedMode == OxyToolMode.AUTO && isGitHubUrl) -> OxyToolMode.GITHUB
-            requestedMode == OxyToolMode.LINK || (requestedMode == OxyToolMode.AUTO && detectedUrl != null && !isGitHubUrl) -> OxyToolMode.LINK
-            wantsSearch -> OxyToolMode.SEARCH
-            requestedMode == OxyToolMode.IMAGE || hasImage -> OxyToolMode.IMAGE
-            else -> OxyToolMode.AUTO
-        }
+        val effectiveMode = resolveEffectiveMode(prompt, requestedMode, hasImage, attachedDocument)
 
         val contextBuilder = StringBuilder()
         val sources = mutableListOf<CitedSource>()
 
-        // Document attachment extraction trace
         if (attachedDocument != null) {
             val start = System.currentTimeMillis()
             onTraceUpdate(
@@ -71,7 +84,7 @@ class OxyAgentTools(
                 )
             )
             contextBuilder.appendLine("ATTACHED FILE (${attachedDocument.fileName}, ${attachedDocument.mimeType}):")
-            contextBuilder.appendLine(attachedDocument.extractedText.take(18_000))
+            contextBuilder.appendLine(attachedDocument.extractedText.take(24_000))
             contextBuilder.appendLine()
             onTraceUpdate(
                 AgentTraceStep(
@@ -84,6 +97,78 @@ class OxyAgentTools(
         }
 
         when (effectiveMode) {
+            OxyToolMode.DEEP_RESEARCH -> {
+                val searchStart = System.currentTimeMillis()
+                onTraceUpdate(
+                    AgentTraceStep(
+                        title = "Deep Research: Search",
+                        detail = "Discovering top sources for \"${prompt.take(65)}\"…",
+                        status = TraceStepStatus.RUNNING
+                    )
+                )
+                val searchResult = performWebSearch(prompt)
+                val searchElapsed = System.currentTimeMillis() - searchStart
+                if (searchResult.error == null && searchResult.sources.isNotEmpty()) {
+                    contextBuilder.appendLine("DEEP RESEARCH SEARCH SNIPPETS:")
+                    contextBuilder.appendLine(searchResult.summary)
+                    contextBuilder.appendLine()
+                    sources.addAll(searchResult.sources)
+                    onTraceUpdate(
+                        AgentTraceStep(
+                            title = "Deep Research: Search",
+                            detail = searchResult.shortStatus,
+                            status = TraceStepStatus.DONE,
+                            durationMs = searchElapsed
+                        )
+                    )
+
+                    val readStart = System.currentTimeMillis()
+                    val topUrls = searchResult.sources.take(3)
+                    onTraceUpdate(
+                        AgentTraceStep(
+                            title = "Deep Research: Reading Pages",
+                            detail = "Extracting full text from top ${topUrls.size} links in parallel…",
+                            status = TraceStepStatus.RUNNING
+                        )
+                    )
+
+                    val fetchedPages = coroutineScope {
+                        topUrls.map { src ->
+                            async { src to fetchWebPage(src.url) }
+                        }.awaitAll()
+                    }
+
+                    var successCount = 0
+                    fetchedPages.forEachIndexed { idx, (src, pageOut) ->
+                        if (pageOut.error == null && pageOut.summary.isNotBlank()) {
+                            successCount++
+                            contextBuilder.appendLine("--- SOURCE ${idx + 1}: ${src.title} (${src.url}) ---")
+                            contextBuilder.appendLine(pageOut.summary.take(4500))
+                            contextBuilder.appendLine()
+                        }
+                    }
+
+                    onTraceUpdate(
+                        AgentTraceStep(
+                            title = "Deep Research: Reading Pages",
+                            detail = "Read $successCount of ${topUrls.size} full articles",
+                            status = if (successCount > 0) TraceStepStatus.DONE else TraceStepStatus.ERROR,
+                            durationMs = System.currentTimeMillis() - readStart
+                        )
+                    )
+                } else {
+                    contextBuilder.appendLine("DEEP RESEARCH NOTE: ${searchResult.error ?: "No results found"}")
+                    onTraceUpdate(
+                        AgentTraceStep(
+                            title = "Deep Research: Search",
+                            detail = searchResult.error ?: "No web sources reachable",
+                            status = TraceStepStatus.ERROR,
+                            durationMs = searchElapsed
+                        )
+                    )
+                }
+            }
+
             OxyToolMode.GITHUB -> {
                 val targetUrl = detectedUrl
                 if (targetUrl != null && githubRegex.containsMatchIn(targetUrl)) {
@@ -241,7 +326,7 @@ class OxyAgentTools(
 
         ToolExecutionResult(
             toolContext = contextBuilder.toString().trim(),
-            sources = sources.distinctBy { it.url }.take(8),
+            sources = sources.distinctBy { it.url }.take(10),
             effectiveMode = effectiveMode
         )
     }
@@ -282,7 +367,6 @@ class OxyAgentTools(
             val defaultBranch = infoJson.optString("default_branch", "main")
             val htmlUrl = infoJson.optString("html_url", "https://github.com/$owner/$repo")
 
-            // Fetch top-level files
             val filesList = mutableListOf<String>()
             runCatching {
                 val filesReq = Request.Builder()
@@ -301,7 +385,6 @@ class OxyAgentTools(
                 }
             }
 
-            // Fetch README
             val readme = runCatching {
                 val readmeReq = Request.Builder()
                     .url("https://raw.githubusercontent.com/$owner/$repo/$defaultBranch/README.md")
@@ -368,11 +451,10 @@ class OxyAgentTools(
 
     private fun performWebSearch(query: String): SingleToolOutput {
         val cleanedQuery = query
-            .replace(Regex("^(search|find|lookup)\\s+", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("^(deep research|research|search|find|lookup)\\s+", RegexOption.IGNORE_CASE), "")
             .trim()
             .take(200)
 
-        // Primary: DuckDuckGo HTML lightweight search (zero API key, real live web results)
         val ddgResults = runCatching { queryDuckDuckGoHtml(cleanedQuery) }.getOrDefault(emptyList())
         if (ddgResults.isNotEmpty()) {
             val formatted = ddgResults.mapIndexed { idx, item ->
@@ -385,7 +467,6 @@ class OxyAgentTools(
             )
         }
 
-        // Fallback: DuckDuckGo Instant Answer JSON + Wikipedia OpenSearch
         val wikiResults = runCatching { queryWikipediaSearch(cleanedQuery) }.getOrDefault(emptyList())
         if (wikiResults.isNotEmpty()) {
             val formatted = wikiResults.mapIndexed { idx, item ->

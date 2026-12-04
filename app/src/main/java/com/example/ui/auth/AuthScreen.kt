@@ -51,16 +51,7 @@ import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import com.example.R
-import com.example.ui.theme.ChatGptBg
-import com.example.ui.theme.ChatGptBorder
-import com.example.ui.theme.ChatGptComposerBg
-import com.example.ui.theme.ChatGptOnWhite
-import com.example.ui.theme.ChatGptRed
-import com.example.ui.theme.ChatGptRedContainer
-import com.example.ui.theme.ChatGptTextPrimary
-import com.example.ui.theme.ChatGptTextSecondary
-import com.example.ui.theme.ChatGptTextTertiary
-import com.example.ui.theme.ChatGptWhite
+import com.example.ui.theme.OxyTheme
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -81,6 +72,10 @@ fun attemptAutoSignIn(
     onUnauthenticated: () -> Unit,
     scope: CoroutineScope
 ) {
+    if (com.google.firebase.FirebaseApp.getApps(context).isEmpty()) {
+        onUnauthenticated()
+        return
+    }
     if (Firebase.auth.currentUser != null) {
         onAuthSuccess()
         return
@@ -179,6 +174,7 @@ fun AuthScreen(
     onAuthSuccess: () -> Unit,
     onContinueAsGuest: () -> Unit
 ) {
+    val palette = OxyTheme.palette
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
@@ -205,7 +201,7 @@ fun AuthScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(ChatGptBg)
+            .background(palette.bg)
             .statusBarsPadding()
             .navigationBarsPadding(),
         contentAlignment = Alignment.Center
@@ -220,21 +216,20 @@ fun AuthScreen(
         ) {
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Centered minimalist ChatGPT-style identity mark
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Surface(
                     shape = CircleShape,
-                    color = ChatGptWhite,
+                    color = palette.accentCta,
                     modifier = Modifier.size(56.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Rounded.AutoAwesome,
                             contentDescription = "OXY 4.1",
-                            tint = ChatGptOnWhite,
+                            tint = palette.onAccentCta,
                             modifier = Modifier.size(28.dp)
                         )
                     }
@@ -245,18 +240,17 @@ fun AuthScreen(
                 Text(
                     text = "OXY 4.1",
                     style = MaterialTheme.typography.headlineLarge.copy(fontWeight = FontWeight.SemiBold),
-                    color = ChatGptTextPrimary
+                    color = palette.textPrimary
                 )
 
                 Text(
                     text = "Open-source AI by MR_GAMING1141",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = ChatGptTextSecondary,
+                    color = palette.textSecondary,
                     textAlign = TextAlign.Center
                 )
             }
 
-            // Bottom-anchored crisp action stack (ChatGPT mobile pattern)
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -265,14 +259,14 @@ fun AuthScreen(
                 if (errorMessage != null) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = ChatGptRedContainer,
-                        border = BorderStroke(1.dp, ChatGptRed.copy(alpha = 0.4f)),
+                        color = palette.redContainer,
+                        border = BorderStroke(1.dp, palette.red.copy(alpha = 0.4f)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
                             text = errorMessage!!,
                             style = MaterialTheme.typography.bodySmall,
-                            color = ChatGptTextPrimary,
+                            color = palette.textPrimary,
                             modifier = Modifier.padding(12.dp)
                         )
                     }
@@ -283,8 +277,8 @@ fun AuthScreen(
                     enabled = !isLoading,
                     shape = RoundedCornerShape(28.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = ChatGptWhite,
-                        contentColor = ChatGptOnWhite
+                        containerColor = palette.accentCta,
+                        contentColor = palette.onAccentCta
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -320,10 +314,10 @@ fun AuthScreen(
                     },
                     enabled = !isLoading && !checkingAutoSignIn,
                     shape = RoundedCornerShape(28.dp),
-                    border = BorderStroke(1.dp, ChatGptBorder),
+                    border = BorderStroke(1.dp, palette.border),
                     colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = ChatGptComposerBg,
-                        contentColor = ChatGptTextPrimary
+                        containerColor = palette.composerBg,
+                        contentColor = palette.textPrimary
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -333,7 +327,7 @@ fun AuthScreen(
                     if (isLoading || checkingAutoSignIn) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(18.dp),
-                            color = ChatGptTextPrimary,
+                            color = palette.textPrimary,
                             strokeWidth = 2.dp
                         )
                         Spacer(modifier = Modifier.width(10.dp))
@@ -352,9 +346,9 @@ fun AuthScreen(
                 Spacer(modifier = Modifier.height(4.dp))
 
                 Text(
-                    text = "Local open-source models with zero API keys • Optional cloud sync",
+                    text = "Local open-source models (16K context) • Zero API keys",
                     style = MaterialTheme.typography.bodySmall,
-                    color = ChatGptTextTertiary,
+                    color = palette.textTertiary,
                     textAlign = TextAlign.Center
                 )
             }

@@ -28,6 +28,8 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+import org.json.JSONArray
+import org.json.JSONObject
 
 class OxyFirestoreRepository(
     private val db: FirebaseFirestore
@@ -141,7 +143,6 @@ class OxyFirestoreRepository(
             require(conversationId.isNotBlank()) { "Conversation ID cannot be blank" }
             val convRef = userDoc(uid).collection("conversations").document(conversationId)
             docPath = convRef.path
-            // Delete child messages in chunks to avoid orphaned subcollection records
             val messagesSnap = convRef.collection("messages").get().await()
             if (!messagesSnap.isEmpty) {
                 messagesSnap.documents.chunked(400).forEach { batchDocs ->
@@ -156,6 +157,21 @@ class OxyFirestoreRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.DELETE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun clearAllConversations(): Result<Unit> {
+        return try {
+            val uid = requireUserId()
+            val snap = userDoc(uid).collection("conversations").get().await()
+            snap.documents.forEach { doc ->
+                deleteConversation(doc.id).getOrThrow()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
             Result.failure(e)
         }
     }
@@ -225,6 +241,55 @@ class OxyFirestoreRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.CREATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun updateMessageContent(
+        conversationId: String,
+        messageId: String,
+        newContent: String
+    ): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/conversations/$conversationId/messages/$messageId"
+        return try {
+            val uid = requireUserId()
+            val clean = newContent.trim().take(50000)
+            require(conversationId.isNotBlank() && messageId.isNotBlank() && clean.isNotBlank())
+            val docRef = userDoc(uid)
+                .collection("conversations")
+                .document(conversationId)
+                .collection("messages")
+                .document(messageId)
+            docPath = docRef.path
+            docRef.update(mapOf("content" to clean)).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun deleteMessages(
+        conversationId: String,
+        messageIds: List<String>
+    ): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/conversations/$conversationId/messages"
+        return try {
+            val uid = requireUserId()
+            if (messageIds.isEmpty()) return Result.success(Unit)
+            val col = userDoc(uid).collection("conversations").document(conversationId).collection("messages")
+            messageIds.chunked(400).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { msgId -> batch.delete(col.document(msgId)) }
+                batch.commit().await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docPath)
             Result.failure(e)
         }
     }
@@ -481,6 +546,89 @@ class OxyFirestoreRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.DELETE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun exportWorkspaceJson(): Result<String> {
+        return try {
+            val uid = requireUserId()
+            val convSnap = userDoc(uid).collection("conversations").get().await()
+            val root = JSONObject().apply {
+                put("schema", "oxy-4.1-workspace-v1")
+                put("exportedAtSec", System.currentTimeMillis() / 1000L)
+            }
+            val convArr = JSONArray()
+            val msgsObj = JSONObject()
+            for (cDoc in convSnap.documents) {
+                val conv = cDoc.toObject(Conversation::class.java) ?: continue
+                convArr.put(JSONObject().apply {
+                    put("id", cDoc.id)
+                    put("title", conv.title)
+                    put("personaId", conv.personaId)
+                    put("pinned", conv.pinned)
+                    put("lastMessagePreview", conv.lastMessagePreview)
+                    put("createdAtSec", conv.createdAt?.seconds ?: 0L)
+                    put("updatedAtSec", conv.updatedAt?.seconds ?: 0L)
+                })
+                val mSnap = cDoc.reference.collection("messages").orderBy("createdAt", Query.Direction.ASCENDING).get().await()
+                val mArr = JSONArray()
+                for (mDoc in mSnap.documents) {
+                    val m = mDoc.toObject(ChatMessage::class.java) ?: continue
+                    mArr.put(JSONObject().apply {
+                        put("id", mDoc.id)
+                        put("role", m.role)
+                        put("content", m.content)
+                        put("toolMode", m.toolMode)
+                        put("engineUsed", m.engineUsed)
+                        if (m.attachmentSummary != null) put("attachmentSummary", m.attachmentSummary)
+                    })
+                }
+                msgsObj.put(cDoc.id, mArr)
+            }
+            root.put("conversations", convArr)
+            root.put("messages", msgsObj)
+            Result.success(root.toString(2))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun importWorkspaceJson(rawJson: String): Result<Int> {
+        return try {
+            val root = JSONObject(rawJson)
+            var count = 0
+            val convArr = root.optJSONArray("conversations") ?: JSONArray()
+            val msgsObj = root.optJSONObject("messages")
+            for (i in 0 until convArr.length()) {
+                val c = convArr.getJSONObject(i)
+                val oldId = c.optString("id")
+                val newConvId = createConversation(
+                    title = c.optString("title", "Imported Chat"),
+                    personaId = c.optString("personaId", "builtin_oxy_core"),
+                    lastMessagePreview = c.optString("lastMessagePreview")
+                ).getOrThrow()
+                count++
+                val mArr = msgsObj?.optJSONArray(oldId)
+                if (mArr != null) {
+                    for (j in 0 until mArr.length()) {
+                        val m = mArr.getJSONObject(j)
+                        addMessage(
+                            conversationId = newConvId,
+                            role = m.optString("role", "user"),
+                            content = m.optString("content"),
+                            toolMode = OxyToolMode.safeValueOf(m.optString("toolMode")),
+                            engineUsed = m.optString("engineUsed")
+                        )
+                    }
+                }
+            }
+            Result.success(count)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
             Result.failure(e)
         }
     }

@@ -3,7 +3,12 @@ package com.example.ui.components
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.animation.AnimatedVisibility
@@ -19,6 +24,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -29,11 +35,14 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckBox
+import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -43,6 +52,9 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -54,6 +66,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -70,6 +83,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -78,35 +92,27 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.example.data.model.AgentTraceStep
 import com.example.data.model.CitedSource
 import com.example.data.model.TraceStepStatus
-import com.example.ui.theme.ChatGptBorder
-import com.example.ui.theme.ChatGptBorderSubtle
-import com.example.ui.theme.ChatGptCodeBg
-import com.example.ui.theme.ChatGptCodeHeader
-import com.example.ui.theme.ChatGptComposerBg
-import com.example.ui.theme.ChatGptGreen
-import com.example.ui.theme.ChatGptRed
-import com.example.ui.theme.ChatGptSidebarBg
-import com.example.ui.theme.ChatGptSurface
-import com.example.ui.theme.ChatGptTextPrimary
-import com.example.ui.theme.ChatGptTextSecondary
-import com.example.ui.theme.ChatGptTextTertiary
-import com.example.ui.theme.ChatGptWhite
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.OxyPalette
+import com.example.ui.theme.OxyTheme
 import java.util.Locale
 
-private sealed interface MarkdownBlock {
+internal sealed interface MarkdownBlock {
     data class TextBlock(val text: String) : MarkdownBlock
     data class CodeBlock(val language: String, val code: String) : MarkdownBlock
+    data class TableBlock(val headers: List<String>, val rows: List<List<String>>) : MarkdownBlock
 }
 
-private fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
+internal fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
     val result = mutableListOf<MarkdownBlock>()
     val regex = Regex("```([A-Za-z0-9_+\\-#.]*)\\n([\\s\\S]*?)(?:```|$)")
     var cursor = 0
     for (match in regex.findAll(raw)) {
         if (match.range.first > cursor) {
             val before = raw.substring(cursor, match.range.first).trim()
-            if (before.isNotEmpty()) result.add(MarkdownBlock.TextBlock(before))
+            if (before.isNotEmpty()) {
+                result.addAll(splitProseAndTables(before))
+            }
         }
         val lang = match.groupValues[1].trim().ifBlank { "text" }
         val code = match.groupValues[2].trimEnd()
@@ -115,12 +121,63 @@ private fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
     }
     if (cursor < raw.length) {
         val tail = raw.substring(cursor).trim()
-        if (tail.isNotEmpty()) result.add(MarkdownBlock.TextBlock(tail))
+        if (tail.isNotEmpty()) {
+            result.addAll(splitProseAndTables(tail))
+        }
     }
     if (result.isEmpty() && raw.isNotBlank()) {
-        result.add(MarkdownBlock.TextBlock(raw))
+        result.addAll(splitProseAndTables(raw))
     }
     return result
+}
+
+private val TABLE_SEPARATOR_REGEX = Regex("^\\|?(\\s*:?-{2,}:?\\s*\\|)+(\\s*:?-{2,}:?\\s*\\|?)?$")
+
+private fun splitProseAndTables(prose: String): List<MarkdownBlock> {
+    val lines = prose.lines()
+    val blocks = mutableListOf<MarkdownBlock>()
+    val proseBuffer = mutableListOf<String>()
+    var i = 0
+
+    fun flushProse() {
+        val joined = proseBuffer.joinToString("\n").trim()
+        if (joined.isNotEmpty()) blocks.add(MarkdownBlock.TextBlock(joined))
+        proseBuffer.clear()
+    }
+
+    while (i < lines.size) {
+        val line = lines[i]
+        val next = lines.getOrNull(i + 1)?.trim().orEmpty()
+        if (line.contains("|") && next.isNotEmpty() && TABLE_SEPARATOR_REGEX.matches(next)) {
+            val headers = parseTableRowCells(line)
+            if (headers.isNotEmpty()) {
+                flushProse()
+                val rows = mutableListOf<List<String>>()
+                i += 2
+                while (i < lines.size && lines[i].contains("|") && lines[i].isNotBlank()) {
+                    val rowCells = parseTableRowCells(lines[i])
+                    if (rowCells.isNotEmpty()) {
+                        val normalized = List(headers.size) { col -> rowCells.getOrElse(col) { "" } }
+                        rows.add(normalized)
+                    }
+                    i++
+                }
+                blocks.add(MarkdownBlock.TableBlock(headers = headers, rows = rows))
+                continue
+            }
+        }
+        proseBuffer.add(line)
+        i++
+    }
+    flushProse()
+    return blocks
+}
+
+private fun parseTableRowCells(line: String): List<String> {
+    var trimmed = line.trim()
+    if (trimmed.startsWith("|")) trimmed = trimmed.drop(1)
+    if (trimmed.endsWith("|")) trimmed = trimmed.dropLast(1)
+    return trimmed.split("|").map { it.trim() }
 }
 
 private fun isHtmlPreviewable(language: String, code: String): Boolean {
@@ -128,6 +185,99 @@ private fun isHtmlPreviewable(language: String, code: String): Boolean {
     if (l in listOf("html", "htm", "svg")) return true
     val trimmed = code.trimStart().lowercase()
     return trimmed.startsWith("<!doctype html") || trimmed.startsWith("<html") || trimmed.startsWith("<svg")
+}
+
+internal fun highlightSyntax(language: String, code: String): AnnotatedString {
+    val lang = language.lowercase(Locale.US)
+    val kwSet = when (lang) {
+        "kotlin", "kt", "kts", "java" -> setOf(
+            "package", "import", "class", "interface", "object", "data", "sealed", "enum",
+            "fun", "val", "var", "const", "private", "public", "internal", "protected",
+            "override", "suspend", "inline", "return", "if", "else", "when", "for", "while",
+            "try", "catch", "finally", "throw", "null", "true", "false", "this", "super",
+            "companion", "init", "by", "in", "is", "as", "new", "void", "static", "final"
+        )
+        "python", "py" -> setOf(
+            "import", "from", "as", "def", "class", "return", "if", "elif", "else",
+            "for", "while", "in", "is", "not", "and", "or", "try", "except", "finally",
+            "raise", "with", "yield", "lambda", "async", "await", "None", "True", "False", "pass"
+        )
+        "javascript", "js", "typescript", "ts", "jsx", "tsx" -> setOf(
+            "import", "export", "from", "default", "function", "const", "let", "var",
+            "return", "if", "else", "switch", "case", "for", "while", "try", "catch",
+            "finally", "throw", "async", "await", "class", "extends", "new", "this",
+            "null", "undefined", "true", "false", "typeof", "interface", "type"
+        )
+        "bash", "sh", "zsh", "shell" -> setOf(
+            "if", "then", "else", "elif", "fi", "for", "do", "done", "while", "case", "esac",
+            "export", "set", "pkg", "apt", "curl", "wget", "git", "cmake", "ollama", "echo", "cd"
+        )
+        "sql" -> setOf(
+            "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET",
+            "DELETE", "CREATE", "TABLE", "DROP", "JOIN", "LEFT", "RIGHT", "ON", "AND",
+            "OR", "NOT", "NULL", "ORDER", "BY", "GROUP", "LIMIT", "AS",
+            "select", "from", "where", "insert", "into", "values", "update", "set", "delete"
+        )
+        else -> emptySet()
+    }
+
+    val colorComment = Color(0xFF6E7681)
+    val colorString = Color(0xFFA5D6FF)
+    val colorKeyword = Color(0xFFFF7B72)
+    val colorNumber = Color(0xFF79C0FF)
+    val colorAnnotation = Color(0xFFD2A8FF)
+    val colorTag = Color(0xFF7EE787)
+    val colorBase = Color(0xFFE6EDF3)
+
+    val tokenRegex = Regex(
+        """(//[^\n]*|#[^\n]*|/\*[\s\S]*?\*/|<!--[\s\S]*?-->|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|@[A-Za-z_][A-Za-z0-9_]*|</?[A-Za-z][A-Za-z0-9\-]*|\b\d+(?:\.\d+)?[fFLu]?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)"""
+    )
+
+    return buildAnnotatedString {
+        withStyle(SpanStyle(color = colorBase)) {
+            var cursor = 0
+            for (match in tokenRegex.findAll(code)) {
+                if (match.range.first > cursor) {
+                    append(code.substring(cursor, match.range.first))
+                }
+                val token = match.value
+                val style = when {
+                    token.startsWith("//") ||
+                        token.startsWith("/*") ||
+                        token.startsWith("<!--") ||
+                        (token.startsWith("#") && lang in setOf("python", "py", "bash", "sh", "zsh", "shell", "yaml", "yml", "dockerfile", "text")) ->
+                        SpanStyle(color = colorComment, fontStyle = FontStyle.Italic)
+
+                    token.startsWith("\"") || token.startsWith("'") ->
+                        SpanStyle(color = colorString)
+
+                    token.startsWith("@") ->
+                        SpanStyle(color = colorAnnotation)
+
+                    token.startsWith("<") && lang in setOf("html", "htm", "xml", "svg") ->
+                        SpanStyle(color = colorTag, fontWeight = FontWeight.Medium)
+
+                    token.first().isDigit() ->
+                        SpanStyle(color = colorNumber)
+
+                    token in kwSet ->
+                        SpanStyle(color = colorKeyword, fontWeight = FontWeight.Medium)
+
+                    lang == "json" && token in setOf("true", "false", "null") ->
+                        SpanStyle(color = colorKeyword, fontWeight = FontWeight.Medium)
+
+                    else -> SpanStyle(color = colorBase)
+                }
+                withStyle(style) {
+                    append(token)
+                }
+                cursor = match.range.last + 1
+            }
+            if (cursor < code.length) {
+                append(code.substring(cursor))
+            }
+        }
+    }
 }
 
 @Composable
@@ -138,6 +288,7 @@ fun RichMarkdownContent(
     onPreviewHtml: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = OxyTheme.palette
     val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
 
     Column(
@@ -148,8 +299,11 @@ fun RichMarkdownContent(
             when (block) {
                 is MarkdownBlock.TextBlock -> {
                     SelectionContainer {
-                        MarkdownProseBlock(text = block.text)
+                        MarkdownProseBlock(text = block.text, palette = palette)
                     }
+                }
+                is MarkdownBlock.TableBlock -> {
+                    MarkdownTableCard(table = block, palette = palette)
                 }
                 is MarkdownBlock.CodeBlock -> {
                     CodeStudioCard(
@@ -159,7 +313,8 @@ fun RichMarkdownContent(
                         onCopy = { onCopyCode(block.code) },
                         onShare = { onShareCode(block.code) },
                         onPreviewHtml = { onPreviewHtml(block.code) },
-                        cardIndex = idx
+                        cardIndex = idx,
+                        palette = palette
                     )
                 }
             }
@@ -168,56 +323,205 @@ fun RichMarkdownContent(
 }
 
 @Composable
-private fun MarkdownProseBlock(text: String) {
+private fun MarkdownTableCard(
+    table: MarkdownBlock.TableBlock,
+    palette: OxyPalette
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = palette.surface,
+        border = BorderStroke(1.dp, palette.border),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+        ) {
+            Row(
+                modifier = Modifier
+                    .background(palette.surfaceHigh)
+                    .padding(vertical = 10.dp, horizontal = 8.dp)
+            ) {
+                table.headers.forEach { header ->
+                    Text(
+                        text = formatInlineMarkdown(header, palette),
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = palette.textPrimary,
+                        modifier = Modifier
+                            .widthIn(min = 110.dp, max = 240.dp)
+                            .padding(horizontal = 8.dp)
+                    )
+                }
+            }
+            HorizontalDivider(color = palette.border)
+            table.rows.forEachIndexed { rowIdx, row ->
+                Row(
+                    modifier = Modifier
+                        .background(if (rowIdx % 2 == 1) palette.composerBg.copy(alpha = 0.55f) else Color.Transparent)
+                        .padding(vertical = 9.dp, horizontal = 8.dp)
+                ) {
+                    row.forEach { cell ->
+                        Text(
+                            text = formatInlineMarkdown(cell, palette),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textPrimary,
+                            modifier = Modifier
+                                .widthIn(min = 110.dp, max = 240.dp)
+                                .padding(horizontal = 8.dp)
+                        )
+                    }
+                }
+                if (rowIdx < table.rows.lastIndex) {
+                    HorizontalDivider(color = palette.borderSubtle)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MarkdownProseBlock(
+    text: String,
+    palette: OxyPalette
+) {
     val lines = text.lines()
+    val orderedListRegex = Regex("^(\\d+)\\.\\s+(.+)$")
+
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         lines.forEach { rawLine ->
             val trimmed = rawLine.trimStart()
+            val orderedMatch = orderedListRegex.matchEntire(trimmed)
             when {
+                trimmed == "---" || trimmed == "***" -> {
+                    HorizontalDivider(
+                        color = palette.borderSubtle,
+                        modifier = Modifier.padding(vertical = 4.dp)
+                    )
+                }
                 trimmed.startsWith("### ") -> {
                     Text(
-                        text = formatInlineMarkdown(trimmed.removePrefix("### ")),
+                        text = formatInlineMarkdown(trimmed.removePrefix("### "), palette),
                         style = MaterialTheme.typography.titleSmall.copy(
                             fontWeight = FontWeight.SemiBold,
-                            color = ChatGptWhite
+                            color = palette.textPrimary
                         ),
                         modifier = Modifier.padding(top = 4.dp)
                     )
                 }
                 trimmed.startsWith("## ") -> {
                     Text(
-                        text = formatInlineMarkdown(trimmed.removePrefix("## ")),
+                        text = formatInlineMarkdown(trimmed.removePrefix("## "), palette),
                         style = MaterialTheme.typography.titleMedium.copy(
                             fontWeight = FontWeight.SemiBold,
-                            color = ChatGptWhite
+                            color = palette.textPrimary
                         ),
                         modifier = Modifier.padding(top = 6.dp)
                     )
                 }
                 trimmed.startsWith("# ") -> {
                     Text(
-                        text = formatInlineMarkdown(trimmed.removePrefix("# ")),
+                        text = formatInlineMarkdown(trimmed.removePrefix("# "), palette),
                         style = MaterialTheme.typography.titleLarge.copy(
                             fontWeight = FontWeight.SemiBold,
-                            color = ChatGptWhite
+                            color = palette.textPrimary
                         ),
                         modifier = Modifier.padding(top = 6.dp)
                     )
+                }
+                trimmed.startsWith("> ") -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Min)
+                            .background(palette.surface.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+                            .padding(vertical = 8.dp, horizontal = 10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .fillMaxHeight()
+                                .background(palette.green, RoundedCornerShape(2.dp))
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = formatInlineMarkdown(trimmed.removePrefix("> "), palette),
+                            style = MaterialTheme.typography.bodyMedium.copy(fontStyle = FontStyle.Italic),
+                            color = palette.textSecondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                trimmed.startsWith("- [x] ") || trimmed.startsWith("- [X] ") -> {
+                    Row(
+                        verticalAlignment = Alignment.Top,
+                        modifier = Modifier.fillMaxWidth().padding(start = 4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckBox,
+                            contentDescription = "Checked item",
+                            tint = palette.green,
+                            modifier = Modifier.padding(top = 2.dp, end = 8.dp).size(18.dp)
+                        )
+                        Text(
+                            text = formatInlineMarkdown(trimmed.drop(6), palette),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = palette.textPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                trimmed.startsWith("- [ ] ") -> {
+                    Row(
+                        verticalAlignment = Alignment.Top,
+                        modifier = Modifier.fillMaxWidth().padding(start = 4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckBoxOutlineBlank,
+                            contentDescription = "Unchecked item",
+                            tint = palette.textSecondary,
+                            modifier = Modifier.padding(top = 2.dp, end = 8.dp).size(18.dp)
+                        )
+                        Text(
+                            text = formatInlineMarkdown(trimmed.drop(6), palette),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = palette.textPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                orderedMatch != null -> {
+                    Row(modifier = Modifier.fillMaxWidth().padding(start = 4.dp)) {
+                        Text(
+                            text = "${orderedMatch.groupValues[1]}.",
+                            style = MaterialTheme.typography.bodyLarge.copy(
+                                color = palette.textSecondary,
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            modifier = Modifier.padding(end = 8.dp)
+                        )
+                        Text(
+                            text = formatInlineMarkdown(orderedMatch.groupValues[2], palette),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = palette.textPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
                 trimmed.startsWith("- ") || trimmed.startsWith("• ") || trimmed.startsWith("* ") -> {
                     Row(modifier = Modifier.fillMaxWidth().padding(start = 4.dp)) {
                         Text(
                             text = "•",
                             style = MaterialTheme.typography.bodyLarge.copy(
-                                color = ChatGptTextSecondary,
+                                color = palette.textSecondary,
                                 fontWeight = FontWeight.Bold
                             ),
                             modifier = Modifier.padding(end = 10.dp)
                         )
                         Text(
-                            text = formatInlineMarkdown(trimmed.drop(2)),
+                            text = formatInlineMarkdown(trimmed.drop(2), palette),
                             style = MaterialTheme.typography.bodyLarge,
-                            color = ChatGptTextPrimary,
+                            color = palette.textPrimary,
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -227,9 +531,9 @@ private fun MarkdownProseBlock(text: String) {
                 }
                 else -> {
                     Text(
-                        text = formatInlineMarkdown(rawLine),
+                        text = formatInlineMarkdown(rawLine, palette),
                         style = MaterialTheme.typography.bodyLarge,
-                        color = ChatGptTextPrimary
+                        color = palette.textPrimary
                     )
                 }
             }
@@ -237,8 +541,8 @@ private fun MarkdownProseBlock(text: String) {
     }
 }
 
-private fun formatInlineMarkdown(line: String): AnnotatedString = buildAnnotatedString {
-    val tokenRegex = Regex("(\\*\\*[^*]+\\*\\*|`[^`]+`|\\*[^*]+\\*)")
+private fun formatInlineMarkdown(line: String, palette: OxyPalette): AnnotatedString = buildAnnotatedString {
+    val tokenRegex = Regex("(\\*\\*[^*]+\\*\\*|`[^`]+`|\\*[^*]+\\*|\\[[^\\]]+\\]\\([^)]+\\))")
     var index = 0
     for (match in tokenRegex.findAll(line)) {
         if (match.range.first > index) {
@@ -247,7 +551,7 @@ private fun formatInlineMarkdown(line: String): AnnotatedString = buildAnnotated
         val token = match.value
         when {
             token.startsWith("**") && token.endsWith("**") && token.length > 4 -> {
-                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = ChatGptWhite)) {
+                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = palette.textPrimary)) {
                     append(token.substring(2, token.length - 2))
                 }
             }
@@ -255,16 +559,29 @@ private fun formatInlineMarkdown(line: String): AnnotatedString = buildAnnotated
                 withStyle(
                     SpanStyle(
                         fontFamily = JetBrainsMonoFontFamily,
-                        background = ChatGptComposerBg,
-                        color = ChatGptTextPrimary,
+                        background = palette.surfaceHigh,
+                        color = palette.textPrimary,
                         fontSize = 13.sp
                     )
                 ) {
                     append(" ${token.substring(1, token.length - 1)} ")
                 }
             }
+            token.startsWith("[") && token.contains("](") && token.endsWith(")") -> {
+                val closeBracket = token.indexOf("](")
+                val label = token.substring(1, closeBracket)
+                withStyle(
+                    SpanStyle(
+                        color = palette.blue,
+                        textDecoration = TextDecoration.Underline,
+                        fontWeight = FontWeight.Medium
+                    )
+                ) {
+                    append(label)
+                }
+            }
             token.startsWith("*") && token.endsWith("*") && token.length > 2 -> {
-                withStyle(SpanStyle(fontStyle = FontStyle.Italic, color = ChatGptTextSecondary)) {
+                withStyle(SpanStyle(fontStyle = FontStyle.Italic, color = palette.textSecondary)) {
                     append(token.substring(1, token.length - 1))
                 }
             }
@@ -285,19 +602,22 @@ private fun CodeStudioCard(
     onCopy: () -> Unit,
     onShare: () -> Unit,
     onPreviewHtml: () -> Unit,
-    cardIndex: Int
+    cardIndex: Int,
+    palette: OxyPalette
 ) {
+    val highlighted = remember(language, code) { highlightSyntax(language, code) }
+
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = ChatGptCodeBg,
-        border = BorderStroke(1.dp, ChatGptBorderSubtle),
+        color = palette.codeBg,
+        border = BorderStroke(1.dp, palette.borderSubtle),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(ChatGptCodeHeader)
+                    .background(palette.codeHeader)
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -305,7 +625,7 @@ private fun CodeStudioCard(
                 Text(
                     text = language.lowercase(),
                     style = MaterialTheme.typography.labelSmall,
-                    color = ChatGptTextSecondary
+                    color = Color(0xFFB3B9C5)
                 )
 
                 Row(
@@ -323,14 +643,14 @@ private fun CodeStudioCard(
                             Icon(
                                 imageVector = Icons.Rounded.PlayArrow,
                                 contentDescription = "Live Preview",
-                                tint = ChatGptWhite,
+                                tint = Color(0xFF10A37F),
                                 modifier = Modifier.size(15.dp)
                             )
                             Spacer(modifier = Modifier.width(3.dp))
                             Text(
                                 text = "Preview",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = ChatGptWhite
+                                color = Color.White
                             )
                         }
                     }
@@ -345,14 +665,14 @@ private fun CodeStudioCard(
                         Icon(
                             imageVector = Icons.Rounded.ContentCopy,
                             contentDescription = "Copy code",
-                            tint = ChatGptTextSecondary,
+                            tint = Color(0xFFB3B9C5),
                             modifier = Modifier.size(14.dp)
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(
                             text = "Copy code",
                             style = MaterialTheme.typography.labelSmall,
-                            color = ChatGptTextSecondary
+                            color = Color(0xFFB3B9C5)
                         )
                     }
 
@@ -363,7 +683,7 @@ private fun CodeStudioCard(
                         Icon(
                             imageVector = Icons.Rounded.Share,
                             contentDescription = "Share code",
-                            tint = ChatGptTextSecondary,
+                            tint = Color(0xFFB3B9C5),
                             modifier = Modifier.size(15.dp)
                         )
                     }
@@ -378,11 +698,10 @@ private fun CodeStudioCard(
                         .padding(14.dp)
                 ) {
                     Text(
-                        text = code,
+                        text = highlighted,
                         fontFamily = JetBrainsMonoFontFamily,
                         fontSize = 13.sp,
-                        lineHeight = 19.sp,
-                        color = ChatGptTextPrimary
+                        lineHeight = 19.sp
                     )
                 }
             }
@@ -397,6 +716,7 @@ fun AgentTraceAccordion(
     modifier: Modifier = Modifier
 ) {
     if (steps.isEmpty()) return
+    val palette = OxyTheme.palette
     var expanded by remember(isRunning) { mutableStateOf(isRunning) }
     val totalMs = steps.sumOf { it.durationMs }
     val durationLabel = if (totalMs >= 1000L) {
@@ -416,7 +736,7 @@ fun AgentTraceAccordion(
             if (isRunning) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(13.dp),
-                    color = ChatGptTextSecondary,
+                    color = palette.textSecondary,
                     strokeWidth = 1.8.dp
                 )
                 Spacer(modifier = Modifier.width(8.dp))
@@ -428,7 +748,7 @@ fun AgentTraceAccordion(
                     "Thought for $durationLabel"
                 },
                 style = MaterialTheme.typography.labelMedium,
-                color = ChatGptTextSecondary,
+                color = palette.textSecondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -436,7 +756,7 @@ fun AgentTraceAccordion(
             Icon(
                 imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                 contentDescription = if (expanded) "Hide reasoning trace" else "Show reasoning trace",
-                tint = ChatGptTextSecondary,
+                tint = palette.textSecondary,
                 modifier = Modifier.size(18.dp)
             )
         }
@@ -456,7 +776,7 @@ fun AgentTraceAccordion(
                         .padding(start = 4.dp, end = 12.dp)
                         .width(2.dp)
                         .height((steps.size * 34).dp.coerceAtLeast(36.dp))
-                        .background(ChatGptBorder)
+                        .background(palette.border)
                 )
                 Column(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -472,13 +792,13 @@ fun AgentTraceAccordion(
                                     modifier = Modifier
                                         .padding(top = 3.dp)
                                         .size(11.dp),
-                                    color = ChatGptTextSecondary,
+                                    color = palette.textSecondary,
                                     strokeWidth = 1.5.dp
                                 )
                                 TraceStepStatus.DONE -> Icon(
                                     imageVector = Icons.Rounded.Check,
                                     contentDescription = "Done",
-                                    tint = ChatGptGreen,
+                                    tint = palette.green,
                                     modifier = Modifier
                                         .padding(top = 2.dp)
                                         .size(13.dp)
@@ -486,7 +806,7 @@ fun AgentTraceAccordion(
                                 TraceStepStatus.ERROR -> Icon(
                                     imageVector = Icons.Rounded.ErrorOutline,
                                     contentDescription = "Error",
-                                    tint = ChatGptRed,
+                                    tint = palette.red,
                                     modifier = Modifier
                                         .padding(top = 2.dp)
                                         .size(13.dp)
@@ -501,13 +821,13 @@ fun AgentTraceAccordion(
                                     Text(
                                         text = step.title,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = ChatGptTextPrimary
+                                        color = palette.textPrimary
                                     )
                                     if (step.durationMs > 0L) {
                                         Text(
                                             text = "${step.durationMs}ms",
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = ChatGptTextTertiary
+                                            color = palette.textTertiary
                                         )
                                     }
                                 }
@@ -515,7 +835,7 @@ fun AgentTraceAccordion(
                                     Text(
                                         text = step.detail,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = ChatGptTextSecondary
+                                        color = palette.textSecondary
                                     )
                                 }
                             }
@@ -532,6 +852,7 @@ fun AgentTraceAccordion(
 fun CitedSourcesRow(sources: List<CitedSource>) {
     if (sources.isEmpty()) return
     val context = LocalContext.current
+    val palette = OxyTheme.palette
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -540,8 +861,8 @@ fun CitedSourcesRow(sources: List<CitedSource>) {
         sources.forEach { src ->
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = ChatGptSurface,
-                border = BorderStroke(1.dp, ChatGptBorderSubtle),
+                color = palette.surface,
+                border = BorderStroke(1.dp, palette.borderSubtle),
                 modifier = Modifier.clickable {
                     runCatching {
                         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(src.url)))
@@ -555,14 +876,14 @@ fun CitedSourcesRow(sources: List<CitedSource>) {
                     Icon(
                         imageVector = Icons.Rounded.Language,
                         contentDescription = "Open source",
-                        tint = ChatGptTextSecondary,
+                        tint = palette.textSecondary,
                         modifier = Modifier.size(13.dp)
                     )
                     Spacer(modifier = Modifier.width(5.dp))
                     Text(
-                        text = src.title.ifBlank { src.url }.take(30),
+                        text = src.title.ifBlank { src.url }.take(32),
                         style = MaterialTheme.typography.labelSmall,
-                        color = ChatGptTextPrimary,
+                        color = palette.textPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -580,14 +901,34 @@ fun LiveHtmlPreviewSheet(
     onDismiss: () -> Unit,
     onCopiedHtml: () -> Unit
 ) {
+    val palette = OxyTheme.palette
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val clipboard = LocalClipboardManager.current
     var reloadKey by remember { mutableIntStateOf(0) }
+    var renderCrashed by remember { mutableStateOf(false) }
+    var useSoftwareLayer by remember { mutableStateOf(false) }
+    var activeWebView by remember { mutableStateOf<WebView?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            activeWebView?.let { wv ->
+                runCatching {
+                    wv.stopLoading()
+                    wv.loadUrl("about:blank")
+                    wv.clearHistory()
+                    wv.removeAllViews()
+                    (wv.parent as? ViewGroup)?.removeView(wv)
+                    wv.destroy()
+                }
+            }
+            activeWebView = null
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = ChatGptSidebarBg,
+        containerColor = palette.sidebarBg,
         dragHandle = null
     ) {
         Column(
@@ -599,7 +940,7 @@ fun LiveHtmlPreviewSheet(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(ChatGptSidebarBg)
+                    .background(palette.sidebarBg)
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -607,15 +948,20 @@ fun LiveHtmlPreviewSheet(
                 Text(
                     text = "Live HTML Preview",
                     style = MaterialTheme.typography.titleSmall,
-                    color = ChatGptTextPrimary
+                    color = palette.textPrimary
                 )
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { reloadKey++ }) {
+                    IconButton(
+                        onClick = {
+                            renderCrashed = false
+                            reloadKey++
+                        }
+                    ) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
                             contentDescription = "Reload preview",
-                            tint = ChatGptTextPrimary
+                            tint = palette.textPrimary
                         )
                     }
                     IconButton(
@@ -627,7 +973,7 @@ fun LiveHtmlPreviewSheet(
                         Icon(
                             imageVector = Icons.Rounded.ContentCopy,
                             contentDescription = "Copy HTML",
-                            tint = ChatGptTextSecondary
+                            tint = palette.textSecondary
                         )
                     }
                     IconButton(
@@ -637,51 +983,129 @@ fun LiveHtmlPreviewSheet(
                         Icon(
                             imageVector = Icons.Rounded.Close,
                             contentDescription = "Close preview",
-                            tint = ChatGptTextPrimary
+                            tint = palette.textPrimary
                         )
                     }
                 }
             }
 
-            HorizontalDivider(color = ChatGptBorderSubtle)
+            HorizontalDivider(color = palette.borderSubtle)
 
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.White)
+                    .background(if (renderCrashed) palette.bg else Color.White)
             ) {
-                AndroidView(
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            settings.allowFileAccess = false
-                            settings.allowContentAccess = false
-                            webViewClient = WebViewClient()
-                            webChromeClient = WebChromeClient()
-                            loadDataWithBaseURL(
-                                "https://oxy.local/",
-                                htmlContent,
-                                "text/html",
-                                "UTF-8",
-                                null
+                if (renderCrashed) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(24.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = palette.amber,
+                            modifier = Modifier.size(40.dp)
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "Preview renderer restarted safely",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = palette.textPrimary
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Switching to compatibility software rendering prevents GPU renderer crashes.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textSecondary
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Button(
+                            onClick = {
+                                useSoftwareLayer = true
+                                renderCrashed = false
+                                reloadKey++
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = palette.accentCta,
+                                contentColor = palette.onAccentCta
                             )
+                        ) {
+                            Text("Restart Preview")
                         }
-                    },
-                    update = { webView ->
-                        if (webView.tag != reloadKey) {
-                            webView.tag = reloadKey
-                            webView.loadDataWithBaseURL(
-                                "https://oxy.local/",
-                                htmlContent,
-                                "text/html",
-                                "UTF-8",
-                                null
-                            )
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
+                    }
+                } else {
+                    AndroidView(
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                if (useSoftwareLayer) {
+                                    setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+                                }
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.allowFileAccess = false
+                                settings.allowContentAccess = false
+                                webChromeClient = WebChromeClient()
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest?
+                                    ): Boolean {
+                                        val url = request?.url?.toString().orEmpty()
+                                        return !(url.startsWith("https://oxy.local/") || url.startsWith("about:"))
+                                    }
+
+                                    override fun onRenderProcessGone(
+                                        view: WebView?,
+                                        detail: RenderProcessGoneDetail?
+                                    ): Boolean {
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                            runCatching {
+                                                view?.stopLoading()
+                                                (view?.parent as? ViewGroup)?.removeView(view)
+                                                view?.destroy()
+                                            }
+                                            activeWebView = null
+                                            useSoftwareLayer = true
+                                            renderCrashed = true
+                                            return true
+                                        }
+                                        return super.onRenderProcessGone(view, detail)
+                                    }
+                                }
+                                activeWebView = this
+                                tag = reloadKey
+                                loadDataWithBaseURL(
+                                    "https://oxy.local/",
+                                    htmlContent,
+                                    "text/html",
+                                    "UTF-8",
+                                    null
+                                )
+                            }
+                        },
+                        update = { webView ->
+                            activeWebView = webView
+                            if (useSoftwareLayer && webView.layerType != View.LAYER_TYPE_SOFTWARE) {
+                                webView.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+                            }
+                            if (webView.tag != reloadKey) {
+                                webView.tag = reloadKey
+                                webView.loadDataWithBaseURL(
+                                    "https://oxy.local/",
+                                    htmlContent,
+                                    "text/html",
+                                    "UTF-8",
+                                    null
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
         }
     }

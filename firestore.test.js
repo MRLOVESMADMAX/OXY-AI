@@ -267,3 +267,38 @@ test("Owner can manage personas, templates, and memories with strict schema vali
   await assertSucceeds(aliceDb.collection(`users/${ALICE_UID}/memories`).get());
   await assertSucceeds(aliceDb.doc(`users/${ALICE_UID}/memories/m_1`).delete());
 });
+
+test("Owner can use DEEP_RESEARCH mode and edit sent message content", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const past = new Date(Date.now() - 2000);
+
+  await assertSucceeds(
+    aliceDb.doc(`users/${ALICE_UID}/conversations/conv_dr`).set({
+      userId: ALICE_UID,
+      title: "Research Thread",
+      personaId: "builtin_deep_researcher",
+      pinned: false,
+      lastMessagePreview: "Initial",
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.doc(`users/${ALICE_UID}/conversations/conv_dr/messages/msg_u1`).set({
+      userId: ALICE_UID,
+      role: "user",
+      content: "Original research query",
+      toolMode: "DEEP_RESEARCH",
+      engineUsed: "OXY 4.1 Local",
+      createdAt: past,
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.doc(`users/${ALICE_UID}/conversations/conv_dr/messages/msg_u1`).update({
+      content: "Edited research query",
+    })
+  );
+});
+

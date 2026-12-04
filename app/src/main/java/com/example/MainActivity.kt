@@ -10,16 +10,20 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.OxyCrashGuard
 import com.example.core.configureAppCheck
+import com.example.data.OxySettingsRepository
+import com.example.data.model.OxyThemeMode
 import com.example.ui.OxyRootApp
 import com.example.ui.auth.AuthScreen
-import com.example.ui.theme.OxyObsidianBg
 import com.example.ui.theme.OxyTheme
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
@@ -29,23 +33,45 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // STEP 1: Configure Firebase App Check with launch intent BEFORE UI, ViewModels, or Firebase calls
+        // STEP 1: Install crash guard & configure Firebase App Check BEFORE UI, ViewModels, or Firebase calls
+        OxyCrashGuard.install(this)
         configureAppCheck(this, intent)
 
-        // STEP 2: Enable Edge-to-Edge dark system bars for modern Android / Vivo T5x 5G
+        val settingsRepo = OxySettingsRepository(applicationContext)
+
+        // STEP 2: Enable Edge-to-Edge system bars (updated dynamically below per theme)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
         )
 
-        // STEP 3: Render Auth-Gated Compose UI
+        // STEP 3: Render Auth-Gated Compose UI with reactive 3-mode Theme
         setContent {
-            OxyTheme {
+            val settings by settingsRepo.settingsFlow.collectAsStateWithLifecycle(
+                initialValue = com.example.data.model.OxySettings()
+            )
+            val isLightTheme = settings.themeMode.isLight
+
+            LaunchedEffect(isLightTheme) {
+                if (isLightTheme) {
+                    enableEdgeToEdge(
+                        statusBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
+                        navigationBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    )
+                } else {
+                    enableEdgeToEdge(
+                        statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+                        navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
+                    )
+                }
+            }
+
+            OxyTheme(themeMode = settings.themeMode) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
-                    color = OxyObsidianBg
+                    color = OxyTheme.palette.bg
                 ) {
-                    OxyAuthGate()
+                    OxyAuthGate(settingsRepository = settingsRepo)
                 }
             }
         }
@@ -53,7 +79,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun OxyAuthGate() {
+private fun OxyAuthGate(settingsRepository: OxySettingsRepository) {
     var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
     var guestMode by remember { mutableStateOf(false) }
 
@@ -79,6 +105,7 @@ private fun OxyAuthGate() {
                     isGuestMode = false,
                     userEmail = user.email,
                     userDisplayName = user.displayName,
+                    settingsRepository = settingsRepository,
                     onGoogleSignInFromGuest = {
                         guestMode = false
                         currentUser = Firebase.auth.currentUser
@@ -99,6 +126,7 @@ private fun OxyAuthGate() {
                     isGuestMode = true,
                     userEmail = null,
                     userDisplayName = "Guest",
+                    settingsRepository = settingsRepository,
                     onGoogleSignInFromGuest = {
                         guestMode = false
                         currentUser = Firebase.auth.currentUser

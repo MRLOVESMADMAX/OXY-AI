@@ -3,7 +3,7 @@
     <string name="oxy_tagline">Open-Source AI by MR_GAMING1141</string>
     <string name="sign_in_google">Continue with Google</string>
     <string name="continue_as_guest">Continue as Guest</string>
-    <string name="sign_in_subtitle">Open-source local AI with Ollama, Termux llama.cpp, and optional cloud sync.</string>
+    <string name="sign_in_subtitle">Open-source on-device AI, 16K context local servers, and optional cloud sync.</string>
     <string name="composer_placeholder">Ask OXY 4.1</string>
     <string name="new_chat">New chat</string>
     <string name="agent_studio">Agent Studio</string>
@@ -18,4 +18,7 @@
     <string name="regenerate">Retry</string>
     <string name="test_connection">Ping &amp; Scan</string>
     <string name="sign_out">Sign Out</string>
+    <string name="offline_banner">You are offline. On-device &amp; localhost (127.0.0.1) models stay available.</string>
+    <string name="voice_chat_title">OXY 4.1 Voice Mode</string>
+    <string name="deep_research">Deep Research</string>
 </resources>

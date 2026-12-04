@@ -1,10 +1,10 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -28,14 +27,15 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDone
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.Login
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.NetworkCheck
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.RecordVoiceOver
-import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -59,47 +59,36 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.credentials.CredentialManager
 import com.example.agent.ServerPingResult
+import com.example.core.OxyCrashGuard
+import com.example.data.model.DiscoveredLocalServer
+import com.example.data.model.DownloadableModelSpec
+import com.example.data.model.InstalledLocalModel
+import com.example.data.model.LocalModelFormat
 import com.example.data.model.LocalServerType
+import com.example.data.model.ModelDownloadProgress
 import com.example.data.model.OxyEngineMode
 import com.example.data.model.OxyOpenSourceModelSpec
 import com.example.data.model.OxySettings
+import com.example.data.model.OxyThemeMode
 import com.example.ui.auth.onGoogleSignInClicked
-import com.example.ui.theme.ChatGptBg
-import com.example.ui.theme.ChatGptBorder
-import com.example.ui.theme.ChatGptBorderSubtle
-import com.example.ui.theme.ChatGptCodeBg
-import com.example.ui.theme.ChatGptCodeHeader
-import com.example.ui.theme.ChatGptComposerBg
-import com.example.ui.theme.ChatGptGreen
-import com.example.ui.theme.ChatGptGreenSoft
-import com.example.ui.theme.ChatGptOnWhite
-import com.example.ui.theme.ChatGptRed
-import com.example.ui.theme.ChatGptRedContainer
-import com.example.ui.theme.ChatGptSidebarBg
-import com.example.ui.theme.ChatGptSurface
-import com.example.ui.theme.ChatGptSurfaceHigh
-import com.example.ui.theme.ChatGptTextPrimary
-import com.example.ui.theme.ChatGptTextSecondary
-import com.example.ui.theme.ChatGptTextTertiary
-import com.example.ui.theme.ChatGptWhite
-import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.OxyPalette
+import com.example.ui.theme.OxyTheme
+import com.example.viewmodel.StorageStats
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -120,12 +109,34 @@ fun EngineSettingsScreen(
     onUpdateTtsRate: (Float) -> Unit,
     onGoogleSignInSuccess: () -> Unit,
     onExitGuestMode: () -> Unit,
-    onSignOut: () -> Unit
+    onSignOut: () -> Unit,
+    installedLocalModels: List<InstalledLocalModel> = emptyList(),
+    modelDownloadProgress: ModelDownloadProgress? = null,
+    lanDiscoveredServers: List<DiscoveredLocalServer> = emptyList(),
+    scanningLan: Boolean = false,
+    storageStats: StorageStats = StorageStats(),
+    onSelectThemeMode: (OxyThemeMode) -> Unit = {},
+    onUpdateContextLength: (Int) -> Unit = {},
+    onUpdateTemperature: (Float) -> Unit = {},
+    onUpdateMaxTokens: (Int) -> Unit = {},
+    onScanLanServers: () -> Unit = {},
+    onConnectDiscoveredServer: (DiscoveredLocalServer) -> Unit = {},
+    onDownloadLocalModel: (DownloadableModelSpec) -> Unit = {},
+    onDownloadCustomModelUrl: (String) -> Unit = {},
+    onCancelModelDownload: () -> Unit = {},
+    onActivateInstalledModel: (InstalledLocalModel) -> Unit = {},
+    onDeleteInstalledModel: (InstalledLocalModel) -> Unit = {},
+    onExportWorkspaceBackupJson: suspend () -> Result<String> = { Result.success("{}") },
+    onImportWorkspaceBackupJson: (String) -> Unit = {},
+    onClearImageCache: () -> Unit = {},
+    onClearAllLocalModels: () -> Unit = {},
+    onClearAllConversations: () -> Unit = {},
+    onShowMessage: (String) -> Unit = {}
 ) {
     BackHandler(onBack = onBack)
 
+    val palette = OxyTheme.palette
     val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
@@ -135,19 +146,83 @@ fun EngineSettingsScreen(
     var serverUrl by remember(settings.localServerUrl) { mutableStateOf(settings.localServerUrl) }
     var serverType by remember(settings.localServerType) { mutableStateOf(settings.localServerType) }
     var localModel by remember(settings.localModelName) { mutableStateOf(settings.localModelName) }
+    var lastCrashLog by remember { mutableStateOf(OxyCrashGuard.readLastCrash(context)) }
 
-    var modelHubTab by remember { mutableIntStateOf(0) }
-    var copiedNotice by remember { mutableStateOf<String?>(null) }
+    var pendingFileContent by remember { mutableStateOf<String?>(null) }
+
+    val saveTextDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        val contentToWrite = pendingFileContent
+        pendingFileContent = null
+        if (uri != null && contentToWrite != null) {
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(contentToWrite.toByteArray(Charsets.UTF_8))
+                        }
+                    }.isSuccess
+                }
+                onShowMessage(if (ok) "File saved to device" else "Could not write file")
+            }
+        }
+    }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val jsonRes = onExportWorkspaceBackupJson()
+                jsonRes.onSuccess { raw ->
+                    val ok = withContext(Dispatchers.IO) {
+                        runCatching {
+                            context.contentResolver.openOutputStream(uri)?.use { out ->
+                                out.write(raw.toByteArray(Charsets.UTF_8))
+                            }
+                        }.isSuccess
+                    }
+                    onShowMessage(if (ok) "Backup JSON exported" else "Failed writing backup file")
+                }.onFailure { err ->
+                    onShowMessage(err.localizedMessage ?: "Export failed")
+                }
+            }
+        }
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val raw = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+                    }.getOrNull()
+                }
+                if (!raw.isNullOrBlank()) {
+                    onImportWorkspaceBackupJson(raw)
+                } else {
+                    onShowMessage("Selected backup file is empty")
+                }
+            }
+        }
+    }
+
+    val installedGgufPath = remember(installedLocalModels) {
+        installedLocalModels.firstOrNull { it.format == LocalModelFormat.GGUF }?.absolutePath
+    }
 
     Scaffold(
-        containerColor = ChatGptBg,
+        containerColor = palette.bg,
         topBar = {
             TopAppBar(
                 title = {
                     Text(
                         text = "Models & Settings",
                         style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
-                        color = ChatGptTextPrimary
+                        color = palette.textPrimary
                     )
                 },
                 navigationIcon = {
@@ -158,11 +233,11 @@ fun EngineSettingsScreen(
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                             contentDescription = "Back",
-                            tint = ChatGptTextPrimary
+                            tint = palette.textPrimary
                         )
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = ChatGptBg)
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = palette.bg)
             )
         }
     ) { innerPadding ->
@@ -181,17 +256,60 @@ fun EngineSettingsScreen(
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                SectionHeader("AI Engine (Zero API Keys)")
+                SectionHeader("Appearance (3-Mode Theme)", palette)
 
                 Surface(
                     shape = RoundedCornerShape(16.dp),
-                    color = ChatGptComposerBg,
+                    color = palette.composerBg,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Palette, contentDescription = null, tint = palette.textPrimary, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Canvas Theme", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OxyThemeMode.entries.forEach { mode ->
+                                val active = mode == settings.themeMode
+                                Surface(
+                                    shape = RoundedCornerShape(20.dp),
+                                    color = if (active) palette.accentCta else palette.surface,
+                                    border = BorderStroke(1.dp, if (active) palette.accentCta else palette.border),
+                                    modifier = Modifier
+                                        .clickable { onSelectThemeMode(mode) }
+                                        .testTag("theme_mode_${mode.name.lowercase()}")
+                                ) {
+                                    Text(
+                                        text = mode.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (active) palette.onAccentCta else palette.textPrimary,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                SectionHeader("AI Engine (Zero API Keys)", palette)
+
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = palette.composerBg,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column {
                         OxyEngineMode.entries.forEachIndexed { idx, mode ->
                             val selected = mode == settings.engineMode
                             val icon = when (mode) {
+                                OxyEngineMode.ON_DEVICE -> Icons.Rounded.Memory
                                 OxyEngineMode.LOCAL_SERVER -> Icons.Rounded.Dns
                                 OxyEngineMode.CLOUD_PRO -> Icons.Rounded.CloudDone
                                 OxyEngineMode.CLOUD_FAST -> Icons.Rounded.FlashOn
@@ -207,7 +325,7 @@ fun EngineSettingsScreen(
                                 Icon(
                                     imageVector = icon,
                                     contentDescription = null,
-                                    tint = if (selected) ChatGptWhite else ChatGptTextSecondary,
+                                    tint = if (selected) palette.accentCta else palette.textSecondary,
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Spacer(modifier = Modifier.width(12.dp))
@@ -215,34 +333,33 @@ fun EngineSettingsScreen(
                                     Text(
                                         text = mode.displayName,
                                         style = MaterialTheme.typography.titleSmall,
-                                        color = ChatGptTextPrimary
+                                        color = palette.textPrimary
                                     )
                                     Text(
                                         text = mode.subtitle,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = ChatGptTextSecondary
+                                        color = palette.textSecondary
                                     )
                                 }
                                 RadioButton(
                                     selected = selected,
                                     onClick = { onSelectEngineMode(mode) },
                                     colors = RadioButtonDefaults.colors(
-                                        selectedColor = ChatGptWhite,
-                                        unselectedColor = ChatGptTextSecondary
+                                        selectedColor = palette.accentCta,
+                                        unselectedColor = palette.textSecondary
                                     )
                                 )
                             }
                             if (idx < OxyEngineMode.entries.lastIndex) {
-                                HorizontalDivider(color = ChatGptBorderSubtle)
+                                HorizontalDivider(color = palette.borderSubtle)
                             }
                         }
                     }
                 }
 
-                // Auto-Fallback Toggle
                 Surface(
                     shape = RoundedCornerShape(16.dp),
-                    color = ChatGptComposerBg,
+                    color = palette.composerBg,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
@@ -251,18 +368,18 @@ fun EngineSettingsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Auto-fallback if local server is offline",
+                                text = "Auto-fallback if local model/server is offline",
                                 style = MaterialTheme.typography.titleSmall,
-                                color = ChatGptTextPrimary
+                                color = palette.textPrimary
                             )
                             Text(
                                 text = if (settings.autoFallbackToCloud) {
-                                    "Uses built-in zero-key backup automatically when Ollama/Termux isn't running"
+                                    "Uses built-in zero-key backup automatically when offline local engine isn't active"
                                 } else {
                                     "Strict 100% Local-Only mode (never uses cloud backup)"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = ChatGptTextSecondary
+                                color = palette.textSecondary
                             )
                         }
                         Spacer(modifier = Modifier.width(10.dp))
@@ -270,35 +387,109 @@ fun EngineSettingsScreen(
                             checked = settings.autoFallbackToCloud,
                             onCheckedChange = onToggleAutoFallback,
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = ChatGptOnWhite,
-                                checkedTrackColor = ChatGptWhite,
-                                uncheckedThumbColor = ChatGptTextSecondary,
-                                uncheckedTrackColor = ChatGptSurfaceHigh
+                                checkedThumbColor = palette.onAccentCta,
+                                checkedTrackColor = palette.accentCta,
+                                uncheckedThumbColor = palette.textSecondary,
+                                uncheckedTrackColor = palette.surfaceHigh
                             ),
                             modifier = Modifier.testTag("auto_fallback_switch")
                         )
                     }
                 }
 
-                // Local Open-Source Server Connection
-                SectionHeader("Local Open-Source Model Server")
+                SectionHeader("Context Size (16K Default) & Tuning", palette)
+
+                ModelTuningSection(
+                    settings = settings,
+                    palette = palette,
+                    onUpdateContextLength = onUpdateContextLength,
+                    onUpdateTemperature = onUpdateTemperature,
+                    onUpdateMaxTokens = onUpdateMaxTokens
+                )
+
+                SectionHeader("On-Device Offline Models (Download & Run)", palette)
+
+                OnDeviceModelDownloaderSection(
+                    settings = settings,
+                    installedModels = installedLocalModels,
+                    downloadProgress = modelDownloadProgress,
+                    palette = palette,
+                    onDownloadSpec = onDownloadLocalModel,
+                    onDownloadCustomUrl = onDownloadCustomModelUrl,
+                    onCancelDownload = onCancelModelDownload,
+                    onActivateModel = onActivateInstalledModel,
+                    onDeleteModel = onDeleteInstalledModel
+                )
+
+                SectionHeader("Local Open-Source Server & Auto-Scan LAN", palette)
 
                 Surface(
                     shape = RoundedCornerShape(16.dp),
-                    color = ChatGptComposerBg,
+                    color = palette.composerBg,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Text(
-                            text = "Run unlimited open-source models with zero rate limits via Ollama (PC/Termux), on-device llama.cpp GGUF, or oxy_server.py.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ChatGptTextSecondary
-                        )
+                        OutlinedButton(
+                            onClick = onScanLanServers,
+                            enabled = !scanningLan,
+                            border = BorderStroke(1.dp, palette.border),
+                            shape = RoundedCornerShape(22.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("scan_lan_servers_button")
+                        ) {
+                            if (scanningLan) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), color = palette.textPrimary, strokeWidth = 2.dp)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Scanning localhost & LAN…", color = palette.textPrimary)
+                            } else {
+                                Icon(Icons.Rounded.Radar, contentDescription = null, tint = palette.green, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Auto-Scan Localhost & Wi-Fi LAN", color = palette.textPrimary)
+                            }
+                        }
 
-                        // Quick Backend Presets
+                        if (lanDiscoveredServers.isNotEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                lanDiscoveredServers.forEach { srv ->
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = palette.greenSoft,
+                                        border = BorderStroke(1.dp, palette.green.copy(alpha = 0.45f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                serverUrl = srv.url
+                                                serverType = srv.serverType
+                                                if (srv.models.isNotEmpty()) {
+                                                    localModel = srv.models.first()
+                                                }
+                                                onConnectDiscoveredServer(srv)
+                                            }
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            modifier = Modifier.padding(12.dp)
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(srv.label, style = MaterialTheme.typography.labelLarge, color = palette.textPrimary)
+                                                Text(
+                                                    text = "${srv.latencyMs}ms • ${srv.models.size} model(s)",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = palette.textSecondary
+                                                )
+                                            }
+                                            Text("Connect", style = MaterialTheme.typography.labelMedium, color = palette.green)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -312,8 +503,8 @@ fun EngineSettingsScreen(
                                 }
                                 Surface(
                                     shape = RoundedCornerShape(20.dp),
-                                    color = if (active) ChatGptWhite else ChatGptSurface,
-                                    border = BorderStroke(1.dp, if (active) ChatGptWhite else ChatGptBorder),
+                                    color = if (active) palette.accentCta else palette.surface,
+                                    border = BorderStroke(1.dp, if (active) palette.accentCta else palette.border),
                                     modifier = Modifier.clickable {
                                         serverType = type
                                         serverUrl = type.defaultEndpointHint
@@ -322,7 +513,7 @@ fun EngineSettingsScreen(
                                     Text(
                                         text = shortPreset,
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = if (active) ChatGptOnWhite else ChatGptTextPrimary,
+                                        color = if (active) palette.onAccentCta else palette.textPrimary,
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                                     )
                                 }
@@ -353,7 +544,6 @@ fun EngineSettingsScreen(
                             )
                         }
 
-                        // Quick Model Chips (discovered + recommended)
                         val quickModels = remember(discoveredModels) {
                             (discoveredModels + listOf("oxy-4.1", "qwen2.5:3b", "qwen2.5-coder:3b", "llama3.2:3b"))
                                 .distinct()
@@ -367,10 +557,10 @@ fun EngineSettingsScreen(
                                     val picked = tag.equals(localModel.trim(), ignoreCase = true)
                                     Surface(
                                         shape = RoundedCornerShape(16.dp),
-                                        color = if (picked) ChatGptSurfaceHigh else ChatGptSidebarBg,
+                                        color = if (picked) palette.surfaceHigh else palette.sidebarBg,
                                         border = BorderStroke(
                                             1.dp,
-                                            if (picked) ChatGptWhite else ChatGptBorderSubtle
+                                            if (picked) palette.accentCta else palette.borderSubtle
                                         ),
                                         modifier = Modifier.clickable {
                                             localModel = tag
@@ -380,7 +570,7 @@ fun EngineSettingsScreen(
                                         Text(
                                             text = tag,
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = if (picked) ChatGptWhite else ChatGptTextSecondary,
+                                            color = if (picked) palette.textPrimary else palette.textSecondary,
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                         )
                                     }
@@ -398,8 +588,8 @@ fun EngineSettingsScreen(
                                     onSelectEngineMode(OxyEngineMode.LOCAL_SERVER)
                                 },
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = ChatGptWhite,
-                                    contentColor = ChatGptOnWhite
+                                    containerColor = palette.accentCta,
+                                    contentColor = palette.onAccentCta
                                 ),
                                 shape = RoundedCornerShape(24.dp),
                                 modifier = Modifier.weight(1f)
@@ -410,7 +600,7 @@ fun EngineSettingsScreen(
                             OutlinedButton(
                                 onClick = { onTestConnection(serverUrl, serverType) },
                                 enabled = !testingConnection,
-                                border = BorderStroke(1.dp, ChatGptBorder),
+                                border = BorderStroke(1.dp, palette.border),
                                 shape = RoundedCornerShape(24.dp),
                                 modifier = Modifier
                                     .weight(1f)
@@ -419,18 +609,18 @@ fun EngineSettingsScreen(
                                 if (testingConnection) {
                                     CircularProgressIndicator(
                                         modifier = Modifier.size(16.dp),
-                                        color = ChatGptTextPrimary,
+                                        color = palette.textPrimary,
                                         strokeWidth = 2.dp
                                     )
                                 } else {
                                     Icon(
                                         Icons.Rounded.NetworkCheck,
                                         contentDescription = null,
-                                        tint = ChatGptTextPrimary,
+                                        tint = palette.textPrimary,
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Ping & Scan", color = ChatGptTextPrimary)
+                                    Text("Ping Endpoint", color = palette.textPrimary)
                                 }
                             }
                         }
@@ -438,7 +628,7 @@ fun EngineSettingsScreen(
                         if (pingResult != null) {
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
-                                color = if (pingResult.reachable) ChatGptGreenSoft else ChatGptRedContainer,
+                                color = if (pingResult.reachable) palette.greenSoft else palette.redContainer,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Row(
@@ -448,14 +638,14 @@ fun EngineSettingsScreen(
                                     Icon(
                                         imageVector = if (pingResult.reachable) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
                                         contentDescription = null,
-                                        tint = if (pingResult.reachable) ChatGptGreen else ChatGptRed,
+                                        tint = if (pingResult.reachable) palette.green else palette.red,
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
                                         text = pingResult.message,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = ChatGptTextPrimary
+                                        color = palette.textPrimary
                                     )
                                 }
                             }
@@ -463,143 +653,23 @@ fun EngineSettingsScreen(
                     }
                 }
 
-                // OXY 4.1 Open-Source Model Hub (Created by MR_GAMING1141)
-                SectionHeader("OXY 4.1 Open-Source Model Hub (by ${OxyOpenSourceModelSpec.CREATOR_HANDLE})")
+                SectionHeader("OXY 4.1 Model Hub (by ${OxyOpenSourceModelSpec.CREATOR_HANDLE})", palette)
 
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = ChatGptComposerBg,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Rounded.Terminal,
-                                contentDescription = null,
-                                tint = ChatGptWhite,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Column {
-                                Text(
-                                    text = "Build & Run Your Own `oxy-4.1` Open-Source Model",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = ChatGptTextPrimary
-                                )
-                                Text(
-                                    text = "100% open-source weights • Zero API keys • Owned by MR_GAMING1141",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = ChatGptTextSecondary
-                                )
-                            }
-                        }
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf("Modelfile", "Ollama CLI", "Termux On-Device").forEachIndexed { idx, label ->
-                                val active = modelHubTab == idx
-                                Surface(
-                                    shape = RoundedCornerShape(18.dp),
-                                    color = if (active) ChatGptWhite else ChatGptSurface,
-                                    modifier = Modifier.clickable { modelHubTab = idx }
-                                ) {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
-                                        ),
-                                        color = if (active) ChatGptOnWhite else ChatGptTextPrimary,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                                    )
-                                }
-                            }
-                        }
-
-                        val (snippetHeader, snippetBody) = when (modelHubTab) {
-                            0 -> "Modelfile (oxy-4.1)" to OxyOpenSourceModelSpec.ollamaModelfile
-                            1 -> "bash • Ollama Setup" to OxyOpenSourceModelSpec.ollamaSetupCommands
-                            else -> "bash • Termux Vivo T5x 5G Offline" to OxyOpenSourceModelSpec.termuxOnDeviceCommands
-                        }
-
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = ChatGptCodeBg,
-                            border = BorderStroke(1.dp, ChatGptBorderSubtle),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .background(ChatGptCodeHeader)
-                                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        text = snippetHeader,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = ChatGptTextSecondary
-                                    )
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier
-                                            .clickable {
-                                                clipboard.setText(AnnotatedString(snippetBody))
-                                                copiedNotice = "Copied $snippetHeader"
-                                            }
-                                            .padding(horizontal = 6.dp, vertical = 3.dp)
-                                            .testTag("copy_oxy_model_snippet")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.ContentCopy,
-                                            contentDescription = "Copy snippet",
-                                            tint = ChatGptTextPrimary,
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text(
-                                            text = "Copy",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = ChatGptTextPrimary
-                                        )
-                                    }
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState())
-                                        .padding(12.dp)
-                                ) {
-                                    Text(
-                                        text = snippetBody,
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        fontSize = 12.sp,
-                                        lineHeight = 18.sp,
-                                        color = ChatGptTextPrimary
-                                    )
-                                }
-                            }
-                        }
-
-                        if (copiedNotice != null) {
-                            Text(
-                                text = copiedNotice!!,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = ChatGptGreen
-                            )
-                        }
+                OxyModelHubExportSection(
+                    settings = settings,
+                    installedGgufPath = installedGgufPath,
+                    palette = palette,
+                    onSaveScriptFile = { suggestedName, content ->
+                        pendingFileContent = content
+                        saveTextDocumentLauncher.launch(suggestedName)
                     }
-                }
+                )
 
-                // Voice Read-Aloud Settings
-                SectionHeader("Voice & Hinglish Read-Aloud")
+                SectionHeader("Voice & Hinglish Read-Aloud", palette)
 
                 Surface(
                     shape = RoundedCornerShape(16.dp),
-                    color = ChatGptComposerBg,
+                    color = palette.composerBg,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
@@ -612,16 +682,16 @@ fun EngineSettingsScreen(
                                 Icon(
                                     Icons.Rounded.RecordVoiceOver,
                                     contentDescription = null,
-                                    tint = ChatGptTextPrimary,
+                                    tint = palette.textPrimary,
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Read-Aloud Speed", style = MaterialTheme.typography.titleSmall, color = ChatGptTextPrimary)
+                                Text("Read-Aloud Speed", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
                             }
                             Text(
                                 text = String.format(Locale.US, "%.1fx", settings.ttsSpeechRate),
                                 style = MaterialTheme.typography.labelMedium,
-                                color = ChatGptTextSecondary
+                                color = palette.textSecondary
                             )
                         }
                         Slider(
@@ -629,20 +699,38 @@ fun EngineSettingsScreen(
                             onValueChange = onUpdateTtsRate,
                             valueRange = 0.6f..1.8f,
                             colors = SliderDefaults.colors(
-                                thumbColor = ChatGptWhite,
-                                activeTrackColor = ChatGptWhite,
-                                inactiveTrackColor = ChatGptSurfaceHigh
+                                thumbColor = palette.accentCta,
+                                activeTrackColor = palette.accentCta,
+                                inactiveTrackColor = palette.surfaceHigh
                             )
                         )
                     }
                 }
 
-                // Account & Sync
-                SectionHeader(if (isGuestMode) "Guest Session (On-Device)" else "Account")
+                SectionHeader("Data Management & Diagnostics", palette)
+
+                BackupAndStorageSection(
+                    storageStats = storageStats,
+                    lastCrashLog = lastCrashLog,
+                    palette = palette,
+                    onExportWorkspaceBackup = { exportBackupLauncher.launch("oxy_workspace_backup.json") },
+                    onImportWorkspaceBackup = {
+                        importBackupLauncher.launch(arrayOf("application/json", "text/plain"))
+                    },
+                    onClearImageCache = onClearImageCache,
+                    onClearAllModels = onClearAllLocalModels,
+                    onClearAllChats = onClearAllConversations,
+                    onDismissCrashLog = {
+                        OxyCrashGuard.clearLastCrash(context)
+                        lastCrashLog = null
+                    }
+                )
+
+                SectionHeader(if (isGuestMode) "Guest Session (On-Device)" else "Account", palette)
 
                 Surface(
                     shape = RoundedCornerShape(16.dp),
-                    color = ChatGptComposerBg,
+                    color = palette.composerBg,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
@@ -654,19 +742,19 @@ fun EngineSettingsScreen(
                                 Text(
                                     text = "Guest Mode (No Login)",
                                     style = MaterialTheme.typography.titleSmall,
-                                    color = ChatGptTextPrimary
+                                    color = palette.textPrimary
                                 )
                                 Text(
                                     text = "Chats, personas & memory are stored privately on your phone. Sign in with Google anytime to sync across devices.",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = ChatGptTextSecondary
+                                    color = palette.textSecondary
                                 )
                             }
                             if (signInError != null) {
                                 Text(
                                     text = signInError!!,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = ChatGptRed
+                                    color = palette.red
                                 )
                             }
                             Button(
@@ -690,8 +778,8 @@ fun EngineSettingsScreen(
                                 },
                                 enabled = !signingIn,
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = ChatGptWhite,
-                                    contentColor = ChatGptOnWhite
+                                    containerColor = palette.accentCta,
+                                    contentColor = palette.onAccentCta
                                 ),
                                 shape = RoundedCornerShape(24.dp),
                                 modifier = Modifier
@@ -699,7 +787,7 @@ fun EngineSettingsScreen(
                                     .testTag("settings_google_sign_in_button")
                             ) {
                                 if (signingIn) {
-                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), color = ChatGptOnWhite, strokeWidth = 2.dp)
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), color = palette.onAccentCta, strokeWidth = 2.dp)
                                 } else {
                                     Icon(Icons.Rounded.Login, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(8.dp))
@@ -708,38 +796,38 @@ fun EngineSettingsScreen(
                             }
                             OutlinedButton(
                                 onClick = onExitGuestMode,
-                                border = BorderStroke(1.dp, ChatGptBorder),
+                                border = BorderStroke(1.dp, palette.border),
                                 shape = RoundedCornerShape(24.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("exit_guest_mode_button")
                             ) {
-                                Text("Back to Welcome Screen", color = ChatGptTextSecondary)
+                                Text("Back to Welcome Screen", color = palette.textSecondary)
                             }
                         } else {
                             Column {
                                 Text(
                                     text = userDisplayName?.takeIf { it.isNotBlank() } ?: "Google Account",
                                     style = MaterialTheme.typography.titleSmall,
-                                    color = ChatGptTextPrimary
+                                    color = palette.textPrimary
                                 )
                                 Text(
                                     text = userEmail ?: "Synced with Cloud",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = ChatGptTextSecondary
+                                    color = palette.textSecondary
                                 )
                             }
                             OutlinedButton(
                                 onClick = onSignOut,
-                                border = BorderStroke(1.dp, ChatGptRed.copy(alpha = 0.55f)),
+                                border = BorderStroke(1.dp, palette.red.copy(alpha = 0.55f)),
                                 shape = RoundedCornerShape(24.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("sign_out_button")
                             ) {
-                                Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, tint = ChatGptRed, modifier = Modifier.size(18.dp))
+                                Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, tint = palette.red, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Sign Out", color = ChatGptRed)
+                                Text("Sign Out", color = palette.red)
                             }
                         }
                     }
@@ -748,7 +836,7 @@ fun EngineSettingsScreen(
                 Text(
                     text = "OXY 4.1 Open-Source AI • Created by MR_GAMING1141",
                     style = MaterialTheme.typography.bodySmall,
-                    color = ChatGptTextTertiary,
+                    color = palette.textTertiary,
                     modifier = Modifier
                         .align(Alignment.CenterHorizontally)
                         .padding(vertical = 8.dp)
@@ -759,11 +847,11 @@ fun EngineSettingsScreen(
 }
 
 @Composable
-private fun SectionHeader(title: String) {
+private fun SectionHeader(title: String, palette: OxyPalette) {
     Text(
         text = title,
         style = MaterialTheme.typography.labelMedium,
-        color = ChatGptTextSecondary,
+        color = palette.textSecondary,
         modifier = Modifier.padding(start = 4.dp)
     )
 }

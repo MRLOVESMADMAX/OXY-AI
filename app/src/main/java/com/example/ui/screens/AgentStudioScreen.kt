@@ -69,21 +69,8 @@ import com.example.data.model.AgentPersona
 import com.example.data.model.MemoryFact
 import com.example.data.model.OxyToolMode
 import com.example.data.model.PromptTemplate
-import com.example.ui.theme.ChatGptAmber
-import com.example.ui.theme.ChatGptBg
-import com.example.ui.theme.ChatGptBlue
-import com.example.ui.theme.ChatGptBorder
-import com.example.ui.theme.ChatGptBorderSubtle
-import com.example.ui.theme.ChatGptComposerBg
-import com.example.ui.theme.ChatGptGreen
-import com.example.ui.theme.ChatGptOnWhite
-import com.example.ui.theme.ChatGptRed
-import com.example.ui.theme.ChatGptSidebarBg
-import com.example.ui.theme.ChatGptSurface
-import com.example.ui.theme.ChatGptSurfaceHigh
-import com.example.ui.theme.ChatGptTextPrimary
-import com.example.ui.theme.ChatGptTextSecondary
-import com.example.ui.theme.ChatGptWhite
+import com.example.ui.theme.OxyPalette
+import com.example.ui.theme.OxyTheme
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -105,6 +92,7 @@ fun AgentStudioScreen(
 ) {
     BackHandler(onBack = onBack)
 
+    val palette = OxyTheme.palette
     var selectedTab by remember { mutableIntStateOf(0) }
     var editingPersona by remember { mutableStateOf<AgentPersona?>(null) }
     var showPersonaDialog by remember { mutableStateOf(false) }
@@ -115,14 +103,14 @@ fun AgentStudioScreen(
     var showMemoryDialog by remember { mutableStateOf(false) }
 
     Scaffold(
-        containerColor = ChatGptBg,
+        containerColor = palette.bg,
         topBar = {
             TopAppBar(
                 title = {
                     Text(
                         text = "Agent Studio",
                         style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
-                        color = ChatGptTextPrimary
+                        color = palette.textPrimary
                     )
                 },
                 navigationIcon = {
@@ -133,11 +121,11 @@ fun AgentStudioScreen(
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                             contentDescription = "Back to Chat",
-                            tint = ChatGptTextPrimary
+                            tint = palette.textPrimary
                         )
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = ChatGptBg)
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = palette.bg)
             )
         },
         floatingActionButton = {
@@ -156,8 +144,8 @@ fun AgentStudioScreen(
                     }
                 },
                 shape = CircleShape,
-                containerColor = ChatGptWhite,
-                contentColor = ChatGptOnWhite,
+                containerColor = palette.accentCta,
+                contentColor = palette.onAccentCta,
                 modifier = Modifier
                     .navigationBarsPadding()
                     .testTag("studio_add_fab")
@@ -179,34 +167,34 @@ fun AgentStudioScreen(
             ) {
                 TabRow(
                     selectedTabIndex = selectedTab,
-                    containerColor = ChatGptBg,
-                    contentColor = ChatGptWhite,
+                    containerColor = palette.bg,
+                    contentColor = palette.textPrimary,
                     indicator = { tabPositions ->
                         TabRowDefaults.SecondaryIndicator(
                             modifier = Modifier.tabIndicatorOffset(tabPositions[selectedTab]),
-                            color = ChatGptWhite
+                            color = palette.accentCta
                         )
                     }
                 ) {
                     Tab(
                         selected = selectedTab == 0,
                         onClick = { selectedTab = 0 },
-                        selectedContentColor = ChatGptWhite,
-                        unselectedContentColor = ChatGptTextSecondary,
+                        selectedContentColor = palette.textPrimary,
+                        unselectedContentColor = palette.textSecondary,
                         text = { Text("Personas (${personas.size})") }
                     )
                     Tab(
                         selected = selectedTab == 1,
                         onClick = { selectedTab = 1 },
-                        selectedContentColor = ChatGptWhite,
-                        unselectedContentColor = ChatGptTextSecondary,
+                        selectedContentColor = palette.textPrimary,
+                        unselectedContentColor = palette.textSecondary,
                         text = { Text("Prompts (${templates.size})") }
                     )
                     Tab(
                         selected = selectedTab == 2,
                         onClick = { selectedTab = 2 },
-                        selectedContentColor = ChatGptWhite,
-                        unselectedContentColor = ChatGptTextSecondary,
+                        selectedContentColor = palette.textPrimary,
+                        unselectedContentColor = palette.textSecondary,
                         text = { Text("Memory (${memories.size})") }
                     )
                 }
@@ -215,6 +203,7 @@ fun AgentStudioScreen(
                     0 -> PersonasListTab(
                         personas = personas,
                         activePersonaId = activePersonaId,
+                        palette = palette,
                         onSelect = onSelectPersona,
                         onEdit = {
                             editingPersona = it
@@ -225,6 +214,7 @@ fun AgentStudioScreen(
 
                     1 -> TemplatesListTab(
                         templates = templates,
+                        palette = palette,
                         onUse = onUseTemplateInChat,
                         onEdit = {
                             editingTemplate = it
@@ -235,6 +225,7 @@ fun AgentStudioScreen(
 
                     2 -> MemoriesListTab(
                         memories = memories,
+                        palette = palette,
                         onToggle = onToggleMemory,
                         onDelete = onDeleteMemory
                     )
@@ -246,6 +237,7 @@ fun AgentStudioScreen(
     if (showPersonaDialog) {
         PersonaEditorDialog(
             initial = editingPersona,
+            palette = palette,
             onDismiss = { showPersonaDialog = false },
             onSave = { name, tagline, prompt, tool, accent ->
                 onSavePersona(editingPersona?.id, name, tagline, prompt, tool, accent)
@@ -257,6 +249,7 @@ fun AgentStudioScreen(
     if (showTemplateDialog) {
         TemplateEditorDialog(
             initial = editingTemplate,
+            palette = palette,
             onDismiss = { showTemplateDialog = false },
             onSave = { title, category, promptText, tool ->
                 onSaveTemplate(editingTemplate?.id, title, category, promptText, tool)
@@ -267,6 +260,7 @@ fun AgentStudioScreen(
 
     if (showMemoryDialog) {
         AddMemoryDialog(
+            palette = palette,
             onDismiss = { showMemoryDialog = false },
             onSave = { fact, category ->
                 onAddMemory(fact, category)
@@ -280,6 +274,7 @@ fun AgentStudioScreen(
 private fun PersonasListTab(
     personas: List<AgentPersona>,
     activePersonaId: String,
+    palette: OxyPalette,
     onSelect: (String) -> Unit,
     onEdit: (AgentPersona) -> Unit,
     onDelete: (String) -> Unit
@@ -291,11 +286,11 @@ private fun PersonasListTab(
     ) {
         items(personas, key = { it.id }) { persona ->
             val active = persona.id == activePersonaId
-            val accent = accentColorFor(persona.accentColorKey)
+            val accent = accentColorFor(persona.accentColorKey, palette)
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = ChatGptComposerBg,
-                border = BorderStroke(1.dp, if (active) ChatGptWhite else ChatGptBorderSubtle),
+                color = palette.composerBg,
+                border = BorderStroke(1.dp, if (active) palette.accentCta else palette.borderSubtle),
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable { onSelect(persona.id) }
@@ -316,7 +311,7 @@ private fun PersonasListTab(
                             Text(
                                 text = persona.name,
                                 style = MaterialTheme.typography.titleMedium,
-                                color = ChatGptTextPrimary
+                                color = palette.textPrimary
                             )
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -324,16 +319,16 @@ private fun PersonasListTab(
                                 Icon(
                                     imageVector = Icons.Rounded.Check,
                                     contentDescription = "Active Persona",
-                                    tint = ChatGptGreen,
+                                    tint = palette.green,
                                     modifier = Modifier.size(19.dp)
                                 )
                             }
                             if (!persona.builtIn) {
                                 IconButton(onClick = { onEdit(persona) }, modifier = Modifier.size(34.dp)) {
-                                    Icon(Icons.Rounded.Edit, contentDescription = "Edit persona", tint = ChatGptTextSecondary, modifier = Modifier.size(17.dp))
+                                    Icon(Icons.Rounded.Edit, contentDescription = "Edit persona", tint = palette.textSecondary, modifier = Modifier.size(17.dp))
                                 }
                                 IconButton(onClick = { onDelete(persona.id) }, modifier = Modifier.size(34.dp)) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete persona", tint = ChatGptRed, modifier = Modifier.size(17.dp))
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete persona", tint = palette.red, modifier = Modifier.size(17.dp))
                                 }
                             }
                         }
@@ -342,13 +337,13 @@ private fun PersonasListTab(
                         Text(
                             text = persona.tagline,
                             style = MaterialTheme.typography.bodySmall,
-                            color = ChatGptTextSecondary
+                            color = palette.textSecondary
                         )
                     }
                     Text(
                         text = persona.systemPrompt,
                         style = MaterialTheme.typography.bodySmall,
-                        color = ChatGptTextSecondary.copy(alpha = 0.72f),
+                        color = palette.textSecondary.copy(alpha = 0.72f),
                         maxLines = 2
                     )
                 }
@@ -361,6 +356,7 @@ private fun PersonasListTab(
 @Composable
 private fun TemplatesListTab(
     templates: List<PromptTemplate>,
+    palette: OxyPalette,
     onUse: (PromptTemplate) -> Unit,
     onEdit: (PromptTemplate) -> Unit,
     onDelete: (String) -> Unit
@@ -373,8 +369,8 @@ private fun TemplatesListTab(
         items(templates, key = { it.id }) { tpl ->
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = ChatGptComposerBg,
-                border = BorderStroke(1.dp, ChatGptBorderSubtle),
+                color = palette.composerBg,
+                border = BorderStroke(1.dp, palette.borderSubtle),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -387,21 +383,21 @@ private fun TemplatesListTab(
                             Text(
                                 text = tpl.title,
                                 style = MaterialTheme.typography.titleMedium,
-                                color = ChatGptTextPrimary
+                                color = palette.textPrimary
                             )
                             Text(
                                 text = "${tpl.category} • ${OxyToolMode.safeValueOf(tpl.recommendedTool).label}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = ChatGptTextSecondary
+                                color = palette.textSecondary
                             )
                         }
                         if (!tpl.builtIn) {
                             Row {
                                 IconButton(onClick = { onEdit(tpl) }, modifier = Modifier.size(34.dp)) {
-                                    Icon(Icons.Rounded.Edit, contentDescription = "Edit template", tint = ChatGptTextSecondary, modifier = Modifier.size(17.dp))
+                                    Icon(Icons.Rounded.Edit, contentDescription = "Edit template", tint = palette.textSecondary, modifier = Modifier.size(17.dp))
                                 }
                                 IconButton(onClick = { onDelete(tpl.id) }, modifier = Modifier.size(34.dp)) {
-                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete template", tint = ChatGptRed, modifier = Modifier.size(17.dp))
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete template", tint = palette.red, modifier = Modifier.size(17.dp))
                                 }
                             }
                         }
@@ -409,14 +405,14 @@ private fun TemplatesListTab(
                     Text(
                         text = tpl.promptText,
                         style = MaterialTheme.typography.bodySmall,
-                        color = ChatGptTextSecondary
+                        color = palette.textSecondary
                     )
                     Button(
                         onClick = { onUse(tpl) },
                         shape = RoundedCornerShape(20.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = ChatGptWhite,
-                            contentColor = ChatGptOnWhite
+                            containerColor = palette.accentCta,
+                            contentColor = palette.onAccentCta
                         )
                     ) {
                         Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -433,6 +429,7 @@ private fun TemplatesListTab(
 @Composable
 private fun MemoriesListTab(
     memories: List<MemoryFact>,
+    palette: OxyPalette,
     onToggle: (MemoryFact) -> Unit,
     onDelete: (String) -> Unit
 ) {
@@ -447,18 +444,18 @@ private fun MemoriesListTab(
                 Icon(
                     imageVector = Icons.Rounded.Psychology,
                     contentDescription = null,
-                    tint = ChatGptTextSecondary,
+                    tint = palette.textSecondary,
                     modifier = Modifier.size(40.dp)
                 )
                 Text(
                     text = "No Saved Memories Yet",
                     style = MaterialTheme.typography.titleMedium,
-                    color = ChatGptTextPrimary
+                    color = palette.textPrimary
                 )
                 Text(
                     text = "Tap + to teach OXY 4.1 facts about your preferences, Hinglish style, or coding stack.",
                     style = MaterialTheme.typography.bodySmall,
-                    color = ChatGptTextSecondary
+                    color = palette.textSecondary
                 )
             }
         }
@@ -471,8 +468,8 @@ private fun MemoriesListTab(
             items(memories, key = { it.id }) { memory ->
                 Surface(
                     shape = RoundedCornerShape(14.dp),
-                    color = ChatGptComposerBg,
-                    border = BorderStroke(1.dp, ChatGptBorderSubtle),
+                    color = palette.composerBg,
+                    border = BorderStroke(1.dp, palette.borderSubtle),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
@@ -483,30 +480,30 @@ private fun MemoriesListTab(
                             Text(
                                 text = memory.category,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (memory.enabled) ChatGptGreen else ChatGptTextSecondary
+                                color = if (memory.enabled) palette.green else palette.textSecondary
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
                                 text = memory.fact,
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = if (memory.enabled) ChatGptTextPrimary else ChatGptTextSecondary
+                                color = if (memory.enabled) palette.textPrimary else palette.textSecondary
                             )
                         }
                         Switch(
                             checked = memory.enabled,
                             onCheckedChange = { onToggle(memory) },
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = ChatGptOnWhite,
-                                checkedTrackColor = ChatGptWhite,
-                                uncheckedThumbColor = ChatGptTextSecondary,
-                                uncheckedTrackColor = ChatGptSurfaceHigh
+                                checkedThumbColor = palette.onAccentCta,
+                                checkedTrackColor = palette.accentCta,
+                                uncheckedThumbColor = palette.textSecondary,
+                                uncheckedTrackColor = palette.surfaceHigh
                             )
                         )
                         IconButton(onClick = { onDelete(memory.id) }) {
                             Icon(
                                 imageVector = Icons.Rounded.DeleteOutline,
                                 contentDescription = "Delete memory",
-                                tint = ChatGptRed
+                                tint = palette.red
                             )
                         }
                     }
@@ -520,6 +517,7 @@ private fun MemoriesListTab(
 @Composable
 private fun PersonaEditorDialog(
     initial: AgentPersona?,
+    palette: OxyPalette,
     onDismiss: () -> Unit,
     onSave: (String, String, String, OxyToolMode, AccentColorKey) -> Unit
 ) {
@@ -531,8 +529,8 @@ private fun PersonaEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = ChatGptSidebarBg,
-        title = { Text(if (initial == null) "New Persona" else "Edit Persona", color = ChatGptTextPrimary) },
+        containerColor = palette.sidebarBg,
+        title = { Text(if (initial == null) "New Persona" else "Edit Persona", color = palette.textPrimary) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
@@ -557,32 +555,32 @@ private fun PersonaEditorDialog(
                     maxLines = 5,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Text("Default Tool", style = MaterialTheme.typography.labelSmall, color = ChatGptTextSecondary)
+                Text("Default Tool", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(OxyToolMode.entries) { mode ->
                         val picked = mode == defaultTool
                         Surface(
                             shape = CircleShape,
-                            color = if (picked) ChatGptWhite else ChatGptComposerBg,
+                            color = if (picked) palette.accentCta else palette.composerBg,
                             modifier = Modifier.clickable { defaultTool = mode }
                         ) {
                             Text(
                                 text = mode.badge,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (picked) ChatGptOnWhite else ChatGptTextPrimary,
+                                color = if (picked) palette.onAccentCta else palette.textPrimary,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                             )
                         }
                     }
                 }
-                Text("Marker Color", style = MaterialTheme.typography.labelSmall, color = ChatGptTextSecondary)
+                Text("Marker Color", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AccentColorKey.entries.forEach { key ->
-                        val c = accentColorFor(key.name)
+                        val c = accentColorFor(key.name, palette)
                         Surface(
                             shape = CircleShape,
                             color = c,
-                            border = if (key == accent) BorderStroke(2.5.dp, ChatGptWhite) else BorderStroke(1.dp, ChatGptBorder),
+                            border = if (key == accent) BorderStroke(2.5.dp, palette.accentCta) else BorderStroke(1.dp, palette.border),
                             modifier = Modifier
                                 .size(28.dp)
                                 .clickable { accent = key }
@@ -595,13 +593,13 @@ private fun PersonaEditorDialog(
             Button(
                 onClick = { onSave(name, tagline, systemPrompt, defaultTool, accent) },
                 enabled = name.isNotBlank() && systemPrompt.isNotBlank(),
-                colors = ButtonDefaults.buttonColors(containerColor = ChatGptWhite, contentColor = ChatGptOnWhite)
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accentCta, contentColor = palette.onAccentCta)
             ) {
                 Text("Save")
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", color = ChatGptTextSecondary) }
+            TextButton(onClick = onDismiss) { Text("Cancel", color = palette.textSecondary) }
         }
     )
 }
@@ -609,6 +607,7 @@ private fun PersonaEditorDialog(
 @Composable
 private fun TemplateEditorDialog(
     initial: PromptTemplate?,
+    palette: OxyPalette,
     onDismiss: () -> Unit,
     onSave: (String, String, String, OxyToolMode) -> Unit
 ) {
@@ -619,8 +618,8 @@ private fun TemplateEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = ChatGptSidebarBg,
-        title = { Text(if (initial == null) "New Prompt Template" else "Edit Template", color = ChatGptTextPrimary) },
+        containerColor = palette.sidebarBg,
+        title = { Text(if (initial == null) "New Prompt Template" else "Edit Template", color = palette.textPrimary) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
@@ -650,13 +649,13 @@ private fun TemplateEditorDialog(
                         val picked = mode == tool
                         Surface(
                             shape = CircleShape,
-                            color = if (picked) ChatGptWhite else ChatGptComposerBg,
+                            color = if (picked) palette.accentCta else palette.composerBg,
                             modifier = Modifier.clickable { tool = mode }
                         ) {
                             Text(
                                 text = mode.badge,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (picked) ChatGptOnWhite else ChatGptTextPrimary,
+                                color = if (picked) palette.onAccentCta else palette.textPrimary,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                             )
                         }
@@ -668,19 +667,20 @@ private fun TemplateEditorDialog(
             Button(
                 onClick = { onSave(title, category, promptText, tool) },
                 enabled = title.isNotBlank() && promptText.isNotBlank(),
-                colors = ButtonDefaults.buttonColors(containerColor = ChatGptWhite, contentColor = ChatGptOnWhite)
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accentCta, contentColor = palette.onAccentCta)
             ) {
                 Text("Save")
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", color = ChatGptTextSecondary) }
+            TextButton(onClick = onDismiss) { Text("Cancel", color = palette.textSecondary) }
         }
     )
 }
 
 @Composable
 private fun AddMemoryDialog(
+    palette: OxyPalette,
     onDismiss: () -> Unit,
     onSave: (String, String) -> Unit
 ) {
@@ -690,8 +690,8 @@ private fun AddMemoryDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = ChatGptSidebarBg,
-        title = { Text("Add Memory", color = ChatGptTextPrimary) },
+        containerColor = palette.sidebarBg,
+        title = { Text("Add Memory", color = palette.textPrimary) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -699,13 +699,13 @@ private fun AddMemoryDialog(
                         val picked = cat == category
                         Surface(
                             shape = CircleShape,
-                            color = if (picked) ChatGptWhite else ChatGptComposerBg,
+                            color = if (picked) palette.accentCta else palette.composerBg,
                             modifier = Modifier.clickable { category = cat }
                         ) {
                             Text(
                                 text = cat,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (picked) ChatGptOnWhite else ChatGptTextPrimary,
+                                color = if (picked) palette.onAccentCta else palette.textPrimary,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                             )
                         }
@@ -725,20 +725,20 @@ private fun AddMemoryDialog(
             Button(
                 onClick = { onSave(fact, category) },
                 enabled = fact.isNotBlank(),
-                colors = ButtonDefaults.buttonColors(containerColor = ChatGptWhite, contentColor = ChatGptOnWhite)
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accentCta, contentColor = palette.onAccentCta)
             ) {
                 Text("Save")
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", color = ChatGptTextSecondary) }
+            TextButton(onClick = onDismiss) { Text("Cancel", color = palette.textSecondary) }
         }
     )
 }
 
-fun accentColorFor(key: String): Color = when (AccentColorKey.safeValueOf(key)) {
-    AccentColorKey.CYAN -> ChatGptWhite
-    AccentColorKey.TEAL -> ChatGptGreen
-    AccentColorKey.INDIGO -> ChatGptBlue
-    AccentColorKey.AMBER -> ChatGptAmber
+fun accentColorFor(key: String, palette: OxyPalette): Color = when (AccentColorKey.safeValueOf(key)) {
+    AccentColorKey.CYAN -> palette.accentCta
+    AccentColorKey.TEAL -> palette.green
+    AccentColorKey.INDIGO -> palette.blue
+    AccentColorKey.AMBER -> palette.amber
 }
