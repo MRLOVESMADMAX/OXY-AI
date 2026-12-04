@@ -8,7 +8,10 @@ import com.example.data.model.OxyOpenSourceModelSpec
 import com.example.data.model.OxySettings
 import com.example.data.model.OxyToolMode
 import com.example.ui.components.MarkdownBlock
+import com.example.ui.components.OxyWebViewRuntime
+import com.example.ui.components.buildSafeHtmlPreviewDocument
 import com.example.ui.components.highlightSyntax
+import com.example.ui.components.isAllowedHtmlPreviewUrl
 import com.example.ui.components.parseMarkdownBlocks
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -166,5 +169,71 @@ class OxyCoreLogicTest {
         val highlighted = highlightSyntax("kotlin", code.code)
         assertEquals(code.code, highlighted.text)
         assertTrue(highlighted.spanStyles.isNotEmpty())
+    }
+
+    @Test
+    fun htmlPreviewSandboxBlocksExternalUrlsAndWrapsFragmentsSafely() {
+        assertTrue(OxyWebViewRuntime.preferSoftwareLayer)
+        assertTrue(isAllowedHtmlPreviewUrl("https://oxy.local/"))
+        assertTrue(isAllowedHtmlPreviewUrl("about:blank"))
+        assertTrue(isAllowedHtmlPreviewUrl("data:image/png;base64,abc"))
+        assertFalse(isAllowedHtmlPreviewUrl("https://evil.example.com/script.js"))
+        assertFalse(isAllowedHtmlPreviewUrl("file:///etc/passwd"))
+
+        val wrappedSvg = buildSafeHtmlPreviewDocument("<svg viewBox='0 0 10 10'></svg>")
+        assertTrue(wrappedSvg.startsWith("<!doctype html>"))
+        assertTrue(wrappedSvg.contains("<meta name=\"viewport\""))
+        assertTrue(wrappedSvg.contains("<svg viewBox='0 0 10 10'></svg>"))
+
+        val fullDoc = "<!DOCTYPE html><html><body><h1>Hi</h1></body></html>"
+        assertEquals(fullDoc, buildSafeHtmlPreviewDocument(fullDoc))
+    }
+
+    @Test
+    fun skillMdAndCuratedOfflineCatalogExposeFlagshipOxySpecs() {
+        val flagship = OxyOpenSourceModelSpec.curatedDownloadableModels.first()
+        assertEquals("qwen25_1_5b_task", flagship.id)
+        assertEquals("OXY 4.1 Local Flagship (1.5B Int8)", flagship.title)
+
+        val skillMd = OxyOpenSourceModelSpec.buildSkillMd(16384)
+        assertTrue(skillMd.contains("MR_GAMING1141"))
+        assertTrue(skillMd.contains("16384"))
+        assertTrue(skillMd.contains("First-Principles"))
+    }
+
+    @Test
+    fun promptDisciplineAndSystemDirectivesAdaptToTaskType() {
+        val engine = OxyAiEngine()
+        assertEquals(
+            OxyAiEngine.PromptDiscipline.DEBUGGING,
+            engine.detectPromptDiscipline("Fix this chromium renderer crash stacktrace", OxyToolMode.AUTO, false)
+        )
+        assertEquals(
+            OxyAiEngine.PromptDiscipline.CODING,
+            engine.detectPromptDiscipline("Build a responsive HTML calculator", OxyToolMode.AUTO, false)
+        )
+        assertEquals(
+            OxyAiEngine.PromptDiscipline.RESEARCH,
+            engine.detectPromptDiscipline("Compare Android phones", OxyToolMode.DEEP_RESEARCH, false)
+        )
+
+        val persona = com.example.data.model.OxyBuiltInDefaults.builtInPersonas.first()
+        val debugDirective = engine.buildSystemInstruction(
+            persona = persona,
+            activeMemories = emptyList(),
+            discipline = OxyAiEngine.PromptDiscipline.DEBUGGING,
+            compactForSmallModel = false
+        )
+        assertTrue(debugDirective.contains("OXY 4.1 SKILL.MD FRONTIER DIRECTIVES"))
+        assertTrue(debugDirective.contains("Debugging Mode"))
+
+        val compactDirective = engine.buildSystemInstruction(
+            persona = persona,
+            activeMemories = emptyList(),
+            discipline = OxyAiEngine.PromptDiscipline.CODING,
+            compactForSmallModel = true
+        )
+        assertTrue(compactDirective.contains("RULES:"))
+        assertFalse(compactDirective.contains("OXY 4.1 SKILL.MD FRONTIER DIRECTIVES"))
     }
 }

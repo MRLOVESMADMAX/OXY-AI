@@ -482,6 +482,7 @@ fun OnDeviceModelDownloaderSection(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun OxyModelHubExportSection(
     settings: OxySettings,
@@ -507,6 +508,11 @@ fun OxyModelHubExportSection(
                 OxyOpenSourceModelSpec.buildModelfile(settings.contextLength, settings.temperature)
             )
             1 -> Triple(
+                "SKILL.md • OXY 4.1 Frontier Spec",
+                "SKILL.md",
+                OxyOpenSourceModelSpec.buildSkillMd(settings.contextLength)
+            )
+            2 -> Triple(
                 "bash • Ollama Setup",
                 "setup_oxy_ollama.sh",
                 OxyOpenSourceModelSpec.buildOllamaSetupCommands(settings.contextLength)
@@ -538,7 +544,7 @@ fun OxyModelHubExportSection(
                 Spacer(modifier = Modifier.width(8.dp))
                 Column {
                     Text(
-                        text = "Export Your `oxy-4.1` Modelfile & Termux Script",
+                        text = "Export `oxy-4.1` Modelfile, SKILL.md & Scripts",
                         style = MaterialTheme.typography.titleSmall,
                         color = palette.textPrimary
                     )
@@ -550,13 +556,18 @@ fun OxyModelHubExportSection(
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("Modelfile", "Ollama CLI", "Termux Script").forEachIndexed { idx, label ->
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf("Modelfile", "SKILL.md", "Ollama CLI", "Termux Script").forEachIndexed { idx, label ->
                     val active = modelHubTab == idx
                     Surface(
                         shape = RoundedCornerShape(18.dp),
                         color = if (active) palette.accentCta else palette.surface,
-                        modifier = Modifier.clickable { modelHubTab = idx }
+                        modifier = Modifier
+                            .clickable { modelHubTab = idx }
+                            .testTag("model_hub_tab_$idx")
                     ) {
                         Text(
                             text = label,

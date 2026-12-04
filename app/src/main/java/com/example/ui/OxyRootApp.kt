@@ -20,15 +20,18 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Dns
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.IosShare
@@ -49,6 +52,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
@@ -96,7 +100,9 @@ import com.example.data.OxyFirestoreRepository
 import com.example.data.OxyLocalGuestRepository
 import com.example.data.OxySettingsRepository
 import com.example.data.model.Conversation
+import com.example.data.model.LocalModelFormat
 import com.example.data.model.OxyEngineMode
+import com.example.data.model.OxyOpenSourceModelSpec
 import com.example.ui.auth.signOutUser
 import com.example.ui.screens.AgentChatScreen
 import com.example.ui.screens.AgentStudioScreen
@@ -724,9 +730,14 @@ fun OxyRootApp(
             onDismissRequest = { showModelSwitcherSheet = false },
             containerColor = palette.sidebarBg
         ) {
+            val offlineTaskModels = installedLocalModels.filter { it.format == LocalModelFormat.MEDIAPIPE_TASK }
+            val flagshipSpec = OxyOpenSourceModelSpec.curatedDownloadableModels.firstOrNull { it.id == "qwen25_1_5b_task" }
+            val featherSpec = OxyOpenSourceModelSpec.curatedDownloadableModels.firstOrNull { it.id == "smollm_135m_task" }
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -770,6 +781,133 @@ fun OxyRootApp(
                                 tint = palette.green,
                                 modifier = Modifier.size(18.dp)
                             )
+                        }
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = palette.composerBg,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = if (offlineTaskModels.isNotEmpty()) {
+                                    "Offline OXY Model Ready (${offlineTaskModels.first().fileName})"
+                                } else {
+                                    "Download Local OXY 4.1 Model (No Cloud)"
+                                },
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (offlineTaskModels.isNotEmpty()) palette.green else palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+
+                        val activeDownload = modelDownloadProgress
+                        if (activeDownload != null && activeDownload.isDownloading) {
+                            val total = activeDownload.totalBytes
+                            val downloaded = activeDownload.bytesDownloaded
+                            if (total > 0L) {
+                                LinearProgressIndicator(
+                                    progress = { (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) },
+                                    color = palette.green,
+                                    trackColor = palette.surfaceHigh,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    color = palette.green,
+                                    trackColor = palette.surfaceHigh,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Downloading ${activeDownload.fileName}…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = { viewModel.cancelModelDownload() }) {
+                                    Text("Cancel", color = palette.red)
+                                }
+                            }
+                        } else if (offlineTaskModels.isEmpty()) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                if (flagshipSpec != null) {
+                                    Button(
+                                        onClick = { viewModel.downloadLocalModel(flagshipSpec) },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = palette.accentCta,
+                                            contentColor = palette.onAccentCta
+                                        ),
+                                        shape = RoundedCornerShape(18.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("quick_download_oxy_flagship")
+                                    ) {
+                                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("1.5B (~1.6GB)", maxLines = 1)
+                                    }
+                                }
+                                if (featherSpec != null) {
+                                    Button(
+                                        onClick = { viewModel.downloadLocalModel(featherSpec) },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = palette.surface,
+                                            contentColor = palette.textPrimary
+                                        ),
+                                        shape = RoundedCornerShape(18.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("quick_download_oxy_feather")
+                                    ) {
+                                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("135M (~180MB)", maxLines = 1)
+                                    }
+                                }
+                            }
+                        } else {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Button(
+                                    onClick = {
+                                        viewModel.activateInstalledModel(offlineTaskModels.first())
+                                        showModelSwitcherSheet = false
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = palette.greenSoft,
+                                        contentColor = palette.green
+                                    ),
+                                    shape = RoundedCornerShape(18.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Use Offline Model", fontWeight = FontWeight.SemiBold)
+                                }
+                            }
                         }
                     }
                 }

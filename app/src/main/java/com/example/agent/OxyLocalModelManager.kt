@@ -1,6 +1,7 @@
 package com.example.agent
 
 import android.content.Context
+import android.os.StatFs
 import android.util.Log
 import com.example.data.model.DownloadableModelSpec
 import com.example.data.model.InstalledLocalModel
@@ -12,7 +13,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -22,6 +22,7 @@ import java.util.concurrent.TimeUnit
 
 private const val TAG = "OxyLocalModelManager"
 private val ALLOWED_MODEL_EXTENSIONS = setOf("task", "litertlm", "bin", "gguf")
+private const val MIN_VALID_MODEL_BYTES = 64L * 1024L
 
 class OxyLocalModelManager(
     context: Context,
@@ -152,6 +153,21 @@ class OxyLocalModelManager(
 
                 val body = response.body ?: throw IllegalStateException("Empty download stream")
                 val totalBytes = body.contentLength()
+                val availableBytes = runCatching { StatFs(modelsDir.absolutePath).availableBytes }.getOrDefault(Long.MAX_VALUE)
+                if (totalBytes > 0L && availableBytes < totalBytes + 64L * 1024L * 1024L) {
+                    val needMb = (totalBytes / (1024L * 1024L)) + 64L
+                    val msg = "Insufficient storage: need ~${needMb} MB free to download $safeFileName."
+                    _downloadProgress.value = ModelDownloadProgress(
+                        modelId = modelId,
+                        fileName = safeFileName,
+                        bytesDownloaded = 0L,
+                        totalBytes = totalBytes,
+                        speedBytesPerSec = 0L,
+                        isDownloading = false,
+                        error = msg
+                    )
+                    return@withContext Result.failure(IllegalStateException(msg))
+                }
                 var downloaded = 0L
                 val startTime = System.currentTimeMillis()
                 var lastEmitTime = startTime
@@ -187,6 +203,21 @@ class OxyLocalModelManager(
                     partFile.delete()
                     _downloadProgress.value = null
                     return@withContext Result.failure(CancellationException("Download cancelled"))
+                }
+
+                if (downloaded < MIN_VALID_MODEL_BYTES) {
+                    partFile.delete()
+                    val msg = "Downloaded file was too small ($downloaded bytes) — URL may point to a webpage instead of model weights."
+                    _downloadProgress.value = ModelDownloadProgress(
+                        modelId = modelId,
+                        fileName = safeFileName,
+                        bytesDownloaded = downloaded,
+                        totalBytes = totalBytes,
+                        speedBytesPerSec = 0L,
+                        isDownloading = false,
+                        error = msg
+                    )
+                    return@withContext Result.failure(IllegalStateException(msg))
                 }
 
                 if (finalFile.exists()) finalFile.delete()

@@ -138,5 +138,9 @@ class OxyUiRobolectricTest {
         composeTestRule.onNodeWithTag("context_preset_32k").performScrollTo().performClick()
         composeTestRule.waitForIdle()
         assertEquals(32768, updatedCtx)
+
+        composeTestRule.onNodeWithTag("model_hub_tab_1").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("SKILL.md • OXY 4.1 Frontier Spec").performScrollTo().assertIsDisplayed()
     }
 }

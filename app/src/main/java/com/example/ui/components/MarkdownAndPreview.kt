@@ -9,8 +9,11 @@ import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.expandVertically
@@ -66,8 +69,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -893,6 +896,50 @@ fun CitedSourcesRow(sources: List<CitedSource>) {
     }
 }
 
+internal object OxyWebViewRuntime {
+    @Volatile
+    var preferSoftwareLayer: Boolean = true
+
+    @Volatile
+    var rendererCrashCount: Int = 0
+}
+
+internal fun isAllowedHtmlPreviewUrl(url: String): Boolean {
+    val normalized = url.trim().lowercase(Locale.US)
+    return normalized.startsWith("https://oxy.local/") ||
+        normalized == "https://oxy.local" ||
+        normalized.startsWith("about:") ||
+        normalized.startsWith("data:") ||
+        normalized.startsWith("blob:")
+}
+
+internal fun buildSafeHtmlPreviewDocument(rawHtml: String): String {
+    val sanitized = rawHtml.replace("\u0000", "").take(512_000).trim()
+    if (sanitized.isEmpty()) {
+        return "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head><body style=\"font-family:sans-serif;padding:16px;color:#333;\"><p>Empty HTML snippet.</p></body></html>"
+    }
+    val lower = sanitized.lowercase(Locale.US)
+    if (lower.startsWith("<!doctype") || lower.startsWith("<html")) {
+        return sanitized
+    }
+    return """
+        <!doctype html>
+        <html>
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <style>
+        html, body { margin: 0; padding: 12px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #111827; background: #ffffff; box-sizing: border-box; }
+        svg { max-width: 100%; height: auto; display: block; }
+        </style>
+        </head>
+        <body>
+        $sanitized
+        </body>
+        </html>
+    """.trimIndent()
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -904,26 +951,11 @@ fun LiveHtmlPreviewSheet(
     val palette = OxyTheme.palette
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val clipboard = LocalClipboardManager.current
+    val safeHtml = remember(htmlContent) { buildSafeHtmlPreviewDocument(htmlContent) }
     var reloadKey by remember { mutableIntStateOf(0) }
     var renderCrashed by remember { mutableStateOf(false) }
-    var useSoftwareLayer by remember { mutableStateOf(false) }
-    var activeWebView by remember { mutableStateOf<WebView?>(null) }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            activeWebView?.let { wv ->
-                runCatching {
-                    wv.stopLoading()
-                    wv.loadUrl("about:blank")
-                    wv.clearHistory()
-                    wv.removeAllViews()
-                    (wv.parent as? ViewGroup)?.removeView(wv)
-                    wv.destroy()
-                }
-            }
-            activeWebView = null
-        }
-    }
+    var useSoftwareLayer by remember { mutableStateOf(OxyWebViewRuntime.preferSoftwareLayer) }
+    var showSourceFallback by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -954,7 +986,10 @@ fun LiveHtmlPreviewSheet(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
                         onClick = {
+                            showSourceFallback = false
                             renderCrashed = false
+                            useSoftwareLayer = true
+                            OxyWebViewRuntime.preferSoftwareLayer = true
                             reloadKey++
                         }
                     ) {
@@ -994,117 +1029,196 @@ fun LiveHtmlPreviewSheet(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(if (renderCrashed) palette.bg else Color.White)
+                    .background(if (renderCrashed || showSourceFallback) palette.bg else Color.White)
             ) {
-                if (renderCrashed) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(24.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.WarningAmber,
-                            contentDescription = null,
-                            tint = palette.amber,
-                            modifier = Modifier.size(40.dp)
-                        )
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Text(
-                            text = "Preview renderer restarted safely",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = palette.textPrimary
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Switching to compatibility software rendering prevents GPU renderer crashes.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.textSecondary
-                        )
-                        Spacer(modifier = Modifier.height(14.dp))
-                        Button(
-                            onClick = {
-                                useSoftwareLayer = true
-                                renderCrashed = false
-                                reloadKey++
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = palette.accentCta,
-                                contentColor = palette.onAccentCta
-                            )
+                when {
+                    showSourceFallback -> {
+                        val scrollState = rememberScrollState()
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(16.dp)
+                                .horizontalScroll(scrollState)
                         ) {
-                            Text("Restart Preview")
+                            Text(
+                                text = "HTML Source View",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.textSecondary,
+                                modifier = Modifier.padding(bottom = 8.dp)
+                            )
+                            SelectionContainer {
+                                Text(
+                                    text = htmlContent,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        lineHeight = 19.sp
+                                    ),
+                                    color = palette.textPrimary
+                                )
+                            }
                         }
                     }
-                } else {
-                    AndroidView(
-                        factory = { ctx ->
-                            WebView(ctx).apply {
-                                if (useSoftwareLayer) {
-                                    setLayerType(View.LAYER_TYPE_SOFTWARE, null)
-                                }
-                                settings.javaScriptEnabled = true
-                                settings.domStorageEnabled = true
-                                settings.allowFileAccess = false
-                                settings.allowContentAccess = false
-                                webChromeClient = WebChromeClient()
-                                webViewClient = object : WebViewClient() {
-                                    override fun shouldOverrideUrlLoading(
-                                        view: WebView?,
-                                        request: WebResourceRequest?
-                                    ): Boolean {
-                                        val url = request?.url?.toString().orEmpty()
-                                        return !(url.startsWith("https://oxy.local/") || url.startsWith("about:"))
-                                    }
 
-                                    override fun onRenderProcessGone(
-                                        view: WebView?,
-                                        detail: RenderProcessGoneDetail?
-                                    ): Boolean {
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                            runCatching {
-                                                view?.stopLoading()
-                                                (view?.parent as? ViewGroup)?.removeView(view)
-                                                view?.destroy()
-                                            }
-                                            activeWebView = null
-                                            useSoftwareLayer = true
-                                            renderCrashed = true
-                                            return true
-                                        }
-                                        return super.onRenderProcessGone(view, detail)
-                                    }
+                    renderCrashed -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(24.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = palette.amber,
+                                modifier = Modifier.size(40.dp)
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = "Preview renderer restarted safely",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = palette.textPrimary
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Compatibility software rendering protects against WebView renderer crashes.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textSecondary
+                            )
+                            Spacer(modifier = Modifier.height(14.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(
+                                    onClick = {
+                                        OxyWebViewRuntime.preferSoftwareLayer = true
+                                        useSoftwareLayer = true
+                                        renderCrashed = false
+                                        reloadKey++
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = palette.accentCta,
+                                        contentColor = palette.onAccentCta
+                                    )
+                                ) {
+                                    Text("Restart Preview")
                                 }
-                                activeWebView = this
-                                tag = reloadKey
-                                loadDataWithBaseURL(
-                                    "https://oxy.local/",
-                                    htmlContent,
-                                    "text/html",
-                                    "UTF-8",
-                                    null
-                                )
+                                Surface(
+                                    shape = RoundedCornerShape(24.dp),
+                                    color = palette.surface,
+                                    border = BorderStroke(1.dp, palette.border),
+                                    modifier = Modifier.clickable { showSourceFallback = true }
+                                ) {
+                                    Text(
+                                        text = "View Source",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = palette.textPrimary,
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                                    )
+                                }
                             }
-                        },
-                        update = { webView ->
-                            activeWebView = webView
-                            if (useSoftwareLayer && webView.layerType != View.LAYER_TYPE_SOFTWARE) {
-                                webView.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
-                            }
-                            if (webView.tag != reloadKey) {
-                                webView.tag = reloadKey
-                                webView.loadDataWithBaseURL(
-                                    "https://oxy.local/",
-                                    htmlContent,
-                                    "text/html",
-                                    "UTF-8",
-                                    null
-                                )
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
+                        }
+                    }
+
+                    else -> {
+                        key(reloadKey, useSoftwareLayer, safeHtml) {
+                            AndroidView(
+                                factory = { ctx ->
+                                    WebView(ctx).apply {
+                                        setLayerType(
+                                            if (useSoftwareLayer) View.LAYER_TYPE_SOFTWARE else View.LAYER_TYPE_HARDWARE,
+                                            null
+                                        )
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                            setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                                            settings.safeBrowsingEnabled = false
+                                        }
+                                        settings.javaScriptEnabled = true
+                                        settings.domStorageEnabled = true
+                                        settings.allowFileAccess = false
+                                        settings.allowContentAccess = false
+                                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                        settings.setSupportMultipleWindows(false)
+                                        settings.javaScriptCanOpenWindowsAutomatically = false
+                                        settings.mediaPlaybackRequiresUserGesture = true
+                                        settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                                        settings.useWideViewPort = true
+                                        settings.loadWithOverviewMode = true
+                                        settings.builtInZoomControls = true
+                                        settings.displayZoomControls = false
+
+                                        webChromeClient = WebChromeClient()
+                                        webViewClient = object : WebViewClient() {
+                                            override fun shouldOverrideUrlLoading(
+                                                view: WebView?,
+                                                request: WebResourceRequest?
+                                            ): Boolean {
+                                                val url = request?.url?.toString().orEmpty()
+                                                return !isAllowedHtmlPreviewUrl(url)
+                                            }
+
+                                            override fun shouldInterceptRequest(
+                                                view: WebView?,
+                                                request: WebResourceRequest?
+                                            ): WebResourceResponse? {
+                                                val url = request?.url?.toString().orEmpty()
+                                                return if (isAllowedHtmlPreviewUrl(url)) {
+                                                    null
+                                                } else {
+                                                    WebResourceResponse(
+                                                        "text/plain",
+                                                        "UTF-8",
+                                                        ByteArrayInputStream(ByteArray(0))
+                                                    )
+                                                }
+                                            }
+
+                                            override fun onRenderProcessGone(
+                                                view: WebView?,
+                                                detail: RenderProcessGoneDetail?
+                                            ): Boolean {
+                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                                    runCatching {
+                                                        view?.stopLoading()
+                                                        (view?.parent as? ViewGroup)?.removeView(view)
+                                                        view?.destroy()
+                                                    }
+                                                    OxyWebViewRuntime.preferSoftwareLayer = true
+                                                    OxyWebViewRuntime.rendererCrashCount += 1
+                                                    useSoftwareLayer = true
+                                                    renderCrashed = true
+                                                    return true
+                                                }
+                                                return super.onRenderProcessGone(view, detail)
+                                            }
+                                        }
+                                        loadDataWithBaseURL(
+                                            "https://oxy.local/",
+                                            safeHtml,
+                                            "text/html",
+                                            "UTF-8",
+                                            null
+                                        )
+                                    }
+                                },
+                                update = { webView ->
+                                    val expectedLayer =
+                                        if (useSoftwareLayer) View.LAYER_TYPE_SOFTWARE else View.LAYER_TYPE_HARDWARE
+                                    if (webView.layerType != expectedLayer) {
+                                        webView.setLayerType(expectedLayer, null)
+                                    }
+                                },
+                                onRelease = { webView ->
+                                    runCatching {
+                                        webView.stopLoading()
+                                        webView.webChromeClient = null
+                                        webView.webViewClient = WebViewClient()
+                                        webView.clearHistory()
+                                        webView.destroy()
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
                 }
             }
         }

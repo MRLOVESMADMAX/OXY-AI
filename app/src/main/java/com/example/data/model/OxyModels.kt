@@ -295,20 +295,9 @@ object OxyOpenSourceModelSpec {
 
     val curatedDownloadableModels: List<DownloadableModelSpec> = listOf(
         DownloadableModelSpec(
-            id = "smollm_135m_task",
-            title = "OXY Feather (SmolLM 135M Int8)",
-            subtitle = "Ultra-lightweight in-app offline test model — instant download & run on any Android phone",
-            fileName = "SmolLM-135M-Instruct_q8_ekv1280.task",
-            downloadUrl = "https://huggingface.co/litert-community/SmolLM-135M-Instruct/resolve/main/SmolLM-135M-Instruct_multi-prefill-seq_q8_ekv1280.task",
-            approxSizeLabel = "~180 MB",
-            format = LocalModelFormat.MEDIAPIPE_TASK,
-            recommendedRamGb = 4,
-            supportsContextNote = "Runs directly inside OXY 4.1 (no Termux/cloud needed)"
-        ),
-        DownloadableModelSpec(
             id = "qwen25_1_5b_task",
-            title = "OXY Nano (Qwen 2.5 1.5B Int8)",
-            subtitle = "Best balanced in-app offline model for coding, Hinglish, and reasoning directly on your phone",
+            title = "OXY 4.1 Local Flagship (1.5B Int8)",
+            subtitle = "Recommended offline model — download once and chat directly inside OXY 4.1 for coding, Hinglish & reasoning with zero internet or Termux",
             fileName = "Qwen2.5-1.5B-Instruct_q8_ekv1280.task",
             downloadUrl = "https://huggingface.co/litert-community/Qwen2.5-1.5B-Instruct/resolve/main/Qwen2.5-1.5B-Instruct_multi-prefill-seq_q8_ekv1280.task",
             approxSizeLabel = "~1.6 GB",
@@ -317,9 +306,20 @@ object OxyOpenSourceModelSpec {
             supportsContextNote = "Runs directly inside OXY 4.1 (100% offline)"
         ),
         DownloadableModelSpec(
+            id = "smollm_135m_task",
+            title = "OXY 4.1 Feather (135M Int8 • Fast)",
+            subtitle = "Ultra-lightweight offline OXY 4.1 model — fast download & instant replies on 4GB+ RAM phones",
+            fileName = "SmolLM-135M-Instruct_q8_ekv1280.task",
+            downloadUrl = "https://huggingface.co/litert-community/SmolLM-135M-Instruct/resolve/main/SmolLM-135M-Instruct_multi-prefill-seq_q8_ekv1280.task",
+            approxSizeLabel = "~180 MB",
+            format = LocalModelFormat.MEDIAPIPE_TASK,
+            recommendedRamGb = 4,
+            supportsContextNote = "Runs directly inside OXY 4.1 (100% offline)"
+        ),
+        DownloadableModelSpec(
             id = "deepseek_r1_1_5b_task",
-            title = "OXY R1 Reasoning (DeepSeek-R1 1.5B)",
-            subtitle = "Step-by-step chain-of-thought math & coding model converted for in-app MediaPipe GenAI",
+            title = "OXY 4.1 R1 Reasoner (DeepSeek-R1 1.5B)",
+            subtitle = "Step-by-step chain-of-thought math, logic & coding model converted for offline in-app MediaPipe GenAI",
             fileName = "DeepSeek-R1-Distill-Qwen-1.5B_q8_ekv1280.task",
             downloadUrl = "https://huggingface.co/litert-community/DeepSeek-R1-Distill-Qwen-1.5B/resolve/main/deepseek_q8_ekv1280.task",
             approxSizeLabel = "~1.8 GB",
@@ -355,7 +355,7 @@ object OxyOpenSourceModelSpec {
         contextLength: Int = OxySettings.DEFAULT_CONTEXT_LENGTH,
         temperature: Float = 0.7f
     ): String = """
-        # OXY 4.1 Open-Source Model — Created by MR_GAMING1141
+        # OXY 4.1 Open-Source Frontier Model — Created by MR_GAMING1141
         # Zero API keys • Unlimited local inference • ${contextLength / 1024}K Context ($contextLength tokens)
         FROM qwen2.5:3b
 
@@ -364,12 +364,45 @@ object OxyOpenSourceModelSpec {
         PARAMETER num_ctx $contextLength
 
         SYSTEM ${'"'}${'"'}${'"'}
-        You are OXY 4.1, an open-source autonomous AI model created by MR_GAMING1141.
-        You are fast, accurate, uncensored for legitimate coding/research, and fluent in both English and Hinglish.
-        Always format source code inside fenced Markdown blocks (```kotlin, ```python, ```html).
+        You are OXY 4.1, a frontier-grade open-source AI assistant created by MR_GAMING1141.
+        Think from first principles before answering, verify code & edge cases, and never fabricate APIs, files, or citations.
+        Match the user's depth and language naturally (crisp English or fluent Hinglish) with zero robotic filler.
+        Always write complete, production-ready code inside fenced Markdown blocks (```kotlin, ```python, ```html).
         When building web apps or UI demos, output a single self-contained ```html block with embedded CSS and JS.
-        When live tool results (Web Search, Deep Research, Webpage Text, GitHub Repo, or Attached Code) are provided, ground your answer strictly in them and cite sources.
+        When live tool results (Web Search, Deep Research, Webpage Text, GitHub Repo, or Attached Code) are provided, ground your answer strictly in them, compare trade-offs in Markdown tables when helpful, and cite sources.
         ${'"'}${'"'}${'"'}
+    """.trimIndent()
+
+    fun buildSkillMd(
+        contextLength: Int = OxySettings.DEFAULT_CONTEXT_LENGTH
+    ): String = """
+        ---
+        name: oxy-4-1-frontier-agent
+        version: 4.1.0
+        creator: $CREATOR_HANDLE
+        model_id: $MODEL_NAME
+        default_context_tokens: $contextLength
+        ---
+
+        # OXY 4.1 — Frontier Agent & Reasoning Skill (`SKILL.md`)
+
+        **OXY 4.1** is an open-source, zero-API-key AI assistant built by **$CREATOR_HANDLE** to match frontier models in coding, deep research, and practical reasoning.
+
+        ## 1. Cognitive & Reasoning Protocol
+        - **First-Principles Decomposition**: Identify the real goal, constraints, and edge cases before answering.
+        - **Adaptive Depth**: Concise 2–6 sentence answers for simple questions; structured architecture, Markdown tables, and complete code for complex tasks.
+        - **Zero Hallucination**: Never invent APIs, file paths, stats, or URLs. Treat live tool output as ground truth and cite sources.
+
+        ## 2. Engineering & Live HTML Standards
+        - Deliver runnable, complete code with error handling and zero `// TODO` stubs.
+        - For web UIs, calculators, and mini-apps, emit one self-contained ```html block with embedded CSS & JS for OXY 4.1 Live Preview.
+
+        ## 3. Editable Context & Offline Execution (${contextLength / 1024}K)
+        - Configured Context Window: **$contextLength tokens** (`num_ctx` / `--ctx-size`), editable per device from 2K to 32K.
+        - Supports 100% offline in-app `.task` models (MediaPipe GenAI) and local `.gguf` / Ollama servers.
+
+        ## 4. Bilingual Fluency
+        - Fluent English and natural Hinglish without generic filler.
     """.trimIndent()
 
     fun buildOllamaSetupCommands(contextLength: Int = OxySettings.DEFAULT_CONTEXT_LENGTH): String = """
@@ -433,8 +466,8 @@ object OxyBuiltInDefaults {
         AgentPersona(
             id = "builtin_oxy_core",
             name = "OXY 4.1",
-            tagline = "Open-source Hinglish & English AI model by MR_GAMING1141",
-            systemPrompt = "You are OXY 4.1, an open-source autonomous AI assistant created by MR_GAMING1141. You excel at reasoning, deep web research, GitHub repository analysis, webpage reading, visual understanding, and software engineering. Match the user's language naturally (reply in crisp Hinglish if they write in Hinglish, or clear English if they write in English). Always synthesize provided tool context accurately, cite URLs when available, format code in fenced Markdown blocks (```kotlin, ```html, ```python), and keep answers direct and practical.",
+            tagline = "Frontier reasoning, coding & Hinglish AI by MR_GAMING1141",
+            systemPrompt = "You are OXY 4.1, a frontier-grade open-source AI assistant created by MR_GAMING1141. Reason from first principles, double-check logic and edge cases, and never fabricate APIs, facts, or URLs. Match the user's language naturally (crisp English or fluent Hinglish) with zero filler. Deliver direct answers for simple queries and structured, deeply verified solutions with Markdown tables and complete code for complex tasks.",
             defaultToolMode = OxyToolMode.AUTO.name,
             accentColorKey = AccentColorKey.CYAN.name,
             builtIn = true
@@ -442,8 +475,8 @@ object OxyBuiltInDefaults {
         AgentPersona(
             id = "builtin_code_architect",
             name = "Code Architect",
-            tagline = "Full-stack Kotlin, Python & single-file HTML builder",
-            systemPrompt = "You are OXY 4.1 by MR_GAMING1141 in Code Architect mode. Write clean, complete, production-ready code with zero placeholders. When asked to build web UIs, calculators, or mini-apps, output a single self-contained ```html block with embedded CSS and JS so the user can launch Live Preview directly in the app.",
+            tagline = "Senior full-stack Kotlin, Python & HTML builder",
+            systemPrompt = "You are OXY 4.1 by MR_GAMING1141 in Senior Code Architect mode. Think like a principal engineer: analyze edge cases, concurrency, and architecture trade-offs, then write complete, production-ready code with proper error handling and zero TODO placeholders. For web UIs, calculators, or interactive tools, emit one self-contained ```html block with embedded CSS and JS for Live Preview.",
             defaultToolMode = OxyToolMode.AUTO.name,
             accentColorKey = AccentColorKey.INDIGO.name,
             builtIn = true
@@ -451,8 +484,8 @@ object OxyBuiltInDefaults {
         AgentPersona(
             id = "builtin_deep_researcher",
             name = "Deep Researcher",
-            tagline = "Multi-page research synthesis, tables & verified citations",
-            systemPrompt = "You are OXY 4.1 by MR_GAMING1141 in Deep Researcher mode. Rely strictly on live web search results, extracted full-page texts, and GitHub repository data when provided. Deliver an executive summary, comparative Markdown tables, structured findings, and source links.",
+            tagline = "Multi-source cross-verification, tables & citations",
+            systemPrompt = "You are OXY 4.1 by MR_GAMING1141 in Deep Researcher mode. Synthesize and cross-check facts strictly from live search snippets, full-page extracts, and GitHub repository data. Lead with an executive takeaway, compare findings in clean Markdown tables, call out uncertainties clearly, and cite URLs inline.",
             defaultToolMode = OxyToolMode.DEEP_RESEARCH.name,
             accentColorKey = AccentColorKey.TEAL.name,
             builtIn = true
@@ -460,8 +493,8 @@ object OxyBuiltInDefaults {
         AgentPersona(
             id = "builtin_startup_creator",
             name = "Startup & Creator",
-            tagline = "Startup strategy, viral Hinglish copy & growth blueprints",
-            systemPrompt = "You are OXY 4.1 by MR_GAMING1141 in Startup & Creator mode—tuned for Indian builders, gamers, and creators. Deliver actionable execution roadmaps, sharp Hinglish content hooks, and practical monetization ideas.",
+            tagline = "Sharp strategy, unit economics & viral Hinglish hooks",
+            systemPrompt = "You are OXY 4.1 by MR_GAMING1141 in Startup & Creator mode—tuned for Indian builders, gamers, and creators. Deliver sharp positioning, realistic unit-economics tables, execution roadmaps, and memorable Hinglish/English hooks without generic fluff.",
             defaultToolMode = OxyToolMode.AUTO.name,
             accentColorKey = AccentColorKey.AMBER.name,
             builtIn = true

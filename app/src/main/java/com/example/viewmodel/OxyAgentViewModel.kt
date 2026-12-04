@@ -895,10 +895,14 @@ class OxyAgentViewModel(
     private fun generateSmartTitle(prompt: String, answer: String): String {
         val cleaned = prompt
             .replace(Regex("https?://\\S+"), "")
+            .replace(Regex("^(please|can you|could you|hey oxy|hi oxy|tell me|explain how to|explain|write|make|build|create)\\s+", RegexOption.IGNORE_CASE), "")
             .replace(Regex("\\s+"), " ")
             .trim()
+            .trimEnd('?', '.', '!')
+            .replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
         if (cleaned.length in 4..44) return cleaned
-        val heading = Regex("(?m)^#{1,3}\\s+(.+)$").find(answer)?.groupValues?.getOrNull(1)?.trim()
+        val heading = Regex("(?m)^#{1,3}\\s+(.+)$").find(answer)?.groupValues?.getOrNull(1)
+            ?.replace("*", "")?.trim()
         if (!heading.isNullOrBlank() && heading.length in 4..48) return heading
         return cleaned.split(" ").take(6).joinToString(" ").ifBlank { "OXY 4.1 Chat" }.take(52)
     }
@@ -907,32 +911,47 @@ class OxyAgentViewModel(
         prompt: String,
         answer: String,
         toolMode: OxyToolMode
-    ): List<String> = when {
-        "```html" in answer.lowercase() -> listOf(
-            "Add dark/light toggle & animations",
-            "Make it responsive for mobile",
-            "Explain how the JS logic works"
-        )
-        "```" in answer -> listOf(
-            "Explain this code step-by-step",
-            "Add unit tests & error handling",
-            "Optimize for lower memory & faster speed"
-        )
-        toolMode == OxyToolMode.DEEP_RESEARCH || toolMode == OxyToolMode.SEARCH -> listOf(
-            "Summarize key takeaways in a table",
-            "Compare pros, cons, and risks",
-            "Explain in crisp Hinglish"
-        )
-        prompt.length < 40 -> listOf(
-            "Go deeper with examples",
-            "Give a quick checklist summary",
-            "Explain in Hinglish"
-        )
-        else -> listOf(
-            "Summarize in 3 bullet points",
-            "Give a practical next-step plan",
-            "Show a concrete example"
-        )
+    ): List<String> {
+        val lowerAnswer = answer.lowercase()
+        val lowerPrompt = prompt.lowercase()
+        val codeLang = Regex("```([a-zA-Z0-9_+#.-]+)").find(lowerAnswer)?.groupValues?.getOrNull(1).orEmpty()
+        return when {
+            codeLang == "html" || codeLang == "htm" -> listOf(
+                "Add dark/light theme toggle & polish",
+                "Make layout responsive for phones",
+                "Add local storage persistence"
+            )
+            codeLang.isNotBlank() -> listOf(
+                "Add unit tests & edge-case checks",
+                "Audit for bugs, race conditions & speed",
+                "Explain the ${codeLang.uppercase()} architecture"
+            )
+            toolMode == OxyToolMode.GITHUB -> listOf(
+                "Audit architecture & key dependencies",
+                "Generate quick-start setup commands",
+                "Summarize pros, risks & open issues"
+            )
+            toolMode == OxyToolMode.DEEP_RESEARCH || toolMode == OxyToolMode.SEARCH -> listOf(
+                "Compare top options in a Markdown table",
+                "Fact-check risks & limitations",
+                "Summarize takeaways in Hinglish"
+            )
+            "|" in answer && "---" in answer -> listOf(
+                "Pick the best option for my use case",
+                "Turn this into a step-by-step action plan",
+                "Show cost & complexity breakdown"
+            )
+            lowerPrompt.length < 40 -> listOf(
+                "Go deeper with concrete examples",
+                "Turn into an actionable checklist",
+                "Explain in crisp Hinglish"
+            )
+            else -> listOf(
+                "Summarize in 3 sharp bullet points",
+                "Challenge assumptions & edge cases",
+                "Give next concrete steps"
+            )
+        }
     }
 
     // --- AGENT STUDIO: PERSONAS, TEMPLATES, MEMORIES ---

@@ -190,6 +190,15 @@ class OxyAiEngine(
         return false
     }
 
+    enum class PromptDiscipline {
+        CODING,
+        DEBUGGING,
+        RESEARCH,
+        STRATEGY_COMPARISON,
+        CREATIVE,
+        GENERAL
+    }
+
     suspend fun generateReplyStream(
         userPrompt: String,
         toolMode: OxyToolMode,
@@ -203,7 +212,13 @@ class OxyAiEngine(
         onStatsUpdate: suspend (tokensPerSec: Float, elapsedMs: Long) -> Unit = { _, _ -> },
         onTokenDelta: suspend (accumulatedText: String) -> Unit
     ): GenerationOutcome {
-        val systemBlock = buildSystemInstruction(persona, activeMemories)
+        val discipline = detectPromptDiscipline(userPrompt, toolMode, attachedImage != null)
+        val systemBlock = buildSystemInstruction(
+            persona = persona,
+            activeMemories = activeMemories,
+            discipline = discipline,
+            compactForSmallModel = settings.engineMode == OxyEngineMode.ON_DEVICE
+        )
         val genStartMs = System.currentTimeMillis()
 
         suspend fun trackDelta(accumulated: String) {
@@ -296,7 +311,7 @@ class OxyAiEngine(
                             initialRunner = { p, tc, hist, onDelta ->
                                 val res = generateWithCloudBackup(
                                     p, tc, systemBlock, hist, if (tc.isNotEmpty() || hist == recentHistory) attachedImage else null,
-                                    fastOnly = false, settings = settings, onTokenDelta = onDelta
+                                    fastOnly = false, discipline = discipline, settings = settings, onTokenDelta = onDelta
                                 )
                                 cloudLabel = "OXY Cloud Backup"
                                 StreamPassResult(res.fullText, res.wasTruncated)
@@ -341,7 +356,7 @@ class OxyAiEngine(
                                 initialRunner = { p, tc, hist, onDelta ->
                                     val res = generateWithCloudBackup(
                                         p, tc, systemBlock, hist, if (hist == recentHistory) attachedImage else null,
-                                        fastOnly = false, settings = settings, onTokenDelta = onDelta
+                                        fastOnly = false, discipline = discipline, settings = settings, onTokenDelta = onDelta
                                     )
                                     StreamPassResult(res.fullText, res.wasTruncated)
                                 },
@@ -388,7 +403,7 @@ class OxyAiEngine(
                             initialRunner = { p, tc, hist, onDelta ->
                                 val res = generateWithCloudBackup(
                                     p, tc, systemBlock, hist, if (hist == recentHistory) attachedImage else null,
-                                    fastOnly = false, settings = settings, onTokenDelta = onDelta
+                                    fastOnly = false, discipline = discipline, settings = settings, onTokenDelta = onDelta
                                 )
                                 StreamPassResult(res.fullText, res.wasTruncated)
                             },
@@ -414,7 +429,7 @@ class OxyAiEngine(
                     initialRunner = { p, tc, hist, onDelta ->
                         val res = generateWithCloudBackup(
                             p, tc, systemBlock, hist, if (hist == recentHistory) attachedImage else null,
-                            fastOnly = true, settings = settings, onTokenDelta = onDelta
+                            fastOnly = true, discipline = discipline, settings = settings, onTokenDelta = onDelta
                         )
                         cloudLabel = res.engineUsedLabel
                         StreamPassResult(res.fullText, res.wasTruncated)
@@ -429,7 +444,7 @@ class OxyAiEngine(
                     initialRunner = { p, tc, hist, onDelta ->
                         val res = generateWithCloudBackup(
                             p, tc, systemBlock, hist, if (hist == recentHistory) attachedImage else null,
-                            fastOnly = false, settings = settings, onTokenDelta = onDelta
+                            fastOnly = false, discipline = discipline, settings = settings, onTokenDelta = onDelta
                         )
                         cloudLabel = res.engineUsedLabel
                         StreamPassResult(res.fullText, res.wasTruncated)
@@ -447,6 +462,7 @@ class OxyAiEngine(
         recentHistory: List<ChatMessage>,
         attachedImage: Bitmap?,
         fastOnly: Boolean,
+        discipline: PromptDiscipline,
         settings: OxySettings,
         onTokenDelta: suspend (String) -> Unit
     ): GenerationOutcome {
@@ -475,9 +491,15 @@ class OxyAiEngine(
             )
         }
 
+        val primaryThinking = when (discipline) {
+            PromptDiscipline.CODING,
+            PromptDiscipline.DEBUGGING,
+            PromptDiscipline.RESEARCH -> ThinkingLevel.MEDIUM
+            else -> ThinkingLevel.LOW
+        }
         val primary = createGeminiModel(
             modelName = PRIMARY_MODEL_NAME,
-            level = ThinkingLevel.LOW,
+            level = primaryThinking,
             systemInstructionText = systemBlock,
             temperature = settings.temperature,
             maxOutputTokens = settings.maxTokens
@@ -706,21 +728,71 @@ class OxyAiEngine(
         )
     }
 
-    private fun buildSystemInstruction(
+    internal fun detectPromptDiscipline(
+        prompt: String,
+        toolMode: OxyToolMode,
+        hasImage: Boolean
+    ): PromptDiscipline {
+        val lower = prompt.lowercase(Locale.US)
+        return when {
+            toolMode == OxyToolMode.DEEP_RESEARCH || toolMode == OxyToolMode.SEARCH || toolMode == OxyToolMode.GITHUB ->
+                PromptDiscipline.RESEARCH
+            lower.contains("error") || lower.contains("exception") || lower.contains("crash") ||
+                lower.contains("bug") || lower.contains("fix") || lower.contains("stacktrace") ->
+                PromptDiscipline.DEBUGGING
+            lower.contains("code") || lower.contains("kotlin") || lower.contains("python") ||
+                lower.contains("html") || lower.contains("javascript") || lower.contains("compose") ||
+                lower.contains("build a") || lower.contains("create an app") || lower.contains("refactor") ||
+                lower.contains("algorithm") || lower.contains("sql") ->
+                PromptDiscipline.CODING
+            lower.contains("compare") || lower.contains("vs") || lower.contains("architecture") ||
+                lower.contains("strategy") || lower.contains("startup") || lower.contains("plan") ||
+                lower.contains("roadmap") ->
+                PromptDiscipline.STRATEGY_COMPARISON
+            lower.contains("caption") || lower.contains("hook") || lower.contains("script") ||
+                lower.contains("story") || lower.contains("post") || lower.contains("hinglish") ->
+                PromptDiscipline.CREATIVE
+            hasImage -> PromptDiscipline.CODING
+            else -> PromptDiscipline.GENERAL
+        }
+    }
+
+    internal fun buildSystemInstruction(
         persona: AgentPersona,
-        activeMemories: List<MemoryFact>
+        activeMemories: List<MemoryFact>,
+        discipline: PromptDiscipline = PromptDiscipline.GENERAL,
+        compactForSmallModel: Boolean = false
     ): String = buildString {
         appendLine(persona.systemPrompt.trim())
         appendLine()
-        appendLine("AGENT FORMATTING RULES:")
-        appendLine("- Use clean Markdown headings, tables, bullet lists, and bold highlights where helpful.")
-        appendLine("- Put all source code inside fenced Markdown blocks with language tags (e.g., ```kotlin, ```python, ```html).")
-        appendLine("- When building interactive web UIs, calculators, or mini-apps, provide a single self-contained ```html file with embedded CSS and JS so OXY 4.1's Live Preview renders it immediately.")
-        appendLine("- When live tool context (web search, deep research, webpage text, GitHub repo, or attached document) is provided, ground your answer in it accurately and cite URLs.")
+        if (compactForSmallModel) {
+            appendLine("RULES: Be direct, accurate, and concise. Use ```language fenced blocks for code. Never invent URLs or APIs.")
+        } else {
+            appendLine("OXY 4.1 SKILL.MD FRONTIER DIRECTIVES:")
+            appendLine("- First-Principles Rigor: Decompose the request, check assumptions & edge cases, and never fabricate APIs, versions, stats, or URLs.")
+            appendLine("- Adaptive Depth: Be crisp (2-6 sentences) for simple factual prompts; give comprehensive, cleanly structured breakdowns for complex tasks. Skip generic pleasantries.")
+            appendLine("- Formatting: Use clear Markdown headings, comparison tables when weighing options, and ```language fenced code blocks.")
+            appendLine("- Live HTML Artifacts: When building web UIs, calculators, or interactive demos, output ONE self-contained ```html block with embedded CSS & JS and no external CDN dependencies.")
+            appendLine("- Tool Grounding: When live tool context (Search, Deep Research, Link, GitHub, Document) is provided, treat it as primary truth and cite URLs inline.")
+            when (discipline) {
+                PromptDiscipline.CODING ->
+                    appendLine("- Engineering Mode: Emit complete, runnable code with imports, error handling, and zero TODO/placeholder stubs.")
+                PromptDiscipline.DEBUGGING ->
+                    appendLine("- Debugging Mode: State the exact root cause first, explain why it occurs, then provide the minimal verified fix and regression check.")
+                PromptDiscipline.RESEARCH ->
+                    appendLine("- Research Mode: Lead with an executive takeaway, cross-check sources, include a Markdown comparison table, and cite URLs.")
+                PromptDiscipline.STRATEGY_COMPARISON ->
+                    appendLine("- Strategy Mode: Compare options with concrete trade-offs in a Markdown table and end with a decisive recommendation.")
+                PromptDiscipline.CREATIVE ->
+                    appendLine("- Creator Mode: Write sharp, original, non-cliche copy tailored to the user's English or Hinglish tone.")
+                PromptDiscipline.GENERAL -> Unit
+            }
+        }
         if (activeMemories.isNotEmpty()) {
             appendLine()
             appendLine("PERSISTENT USER MEMORY BANK (apply naturally when relevant):")
-            activeMemories.take(15).forEach { mem ->
+            val cap = if (compactForSmallModel) 6 else 15
+            activeMemories.take(cap).forEach { mem ->
                 appendLine("- [${mem.category}] ${mem.fact}")
             }
         }

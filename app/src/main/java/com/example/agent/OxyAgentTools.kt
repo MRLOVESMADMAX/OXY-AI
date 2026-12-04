@@ -36,7 +36,8 @@ class OxyAgentTools(
     private val githubRegex = Regex("""github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)""", RegexOption.IGNORE_CASE)
     private val searchKeywords = listOf(
         "search", "latest", "news", "today", "price", "update", "current",
-        "weather", "score", "release", "trending", "who is", "what happened"
+        "weather", "score", "release", "trending", "who is", "what happened",
+        "benchmark", "compare", "changelog", "version", "documentation", "docs", "2025", "2026"
     )
 
     fun resolveEffectiveMode(
@@ -123,11 +124,13 @@ class OxyAgentTools(
                     )
 
                     val readStart = System.currentTimeMillis()
-                    val topUrls = searchResult.sources.take(3)
+                    val topUrls = searchResult.sources
+                        .distinctBy { runCatching { java.net.URI(it.url).host?.removePrefix("www.").orEmpty() }.getOrDefault(it.url) }
+                        .take(4)
                     onTraceUpdate(
                         AgentTraceStep(
                             title = "Deep Research: Reading Pages",
-                            detail = "Extracting full text from top ${topUrls.size} links in parallel…",
+                            detail = "Extracting full text from top ${topUrls.size} distinct domains in parallel…",
                             status = TraceStepStatus.RUNNING
                         )
                     )
@@ -385,6 +388,29 @@ class OxyAgentTools(
                 }
             }
 
+            val manifestCandidate = listOf(
+                "package.json",
+                "app/build.gradle.kts",
+                "build.gradle.kts",
+                "pyproject.toml",
+                "Cargo.toml",
+                "requirements.txt"
+            ).firstOrNull { candidate ->
+                filesList.any { entry -> entry.startsWith(candidate.substringBefore('/')) }
+            }
+
+            val manifestText = if (manifestCandidate != null) {
+                runCatching {
+                    val mReq = Request.Builder()
+                        .url("https://raw.githubusercontent.com/$owner/$repo/$defaultBranch/$manifestCandidate")
+                        .header("User-Agent", "OXY-4.1-Android-Agent")
+                        .build()
+                    httpClient.newCall(mReq).execute().use { resp ->
+                        if (resp.isSuccessful) resp.body?.string().orEmpty().take(3500) else ""
+                    }
+                }.getOrDefault("")
+            } else ""
+
             val readme = runCatching {
                 val readmeReq = Request.Builder()
                     .url("https://raw.githubusercontent.com/$owner/$repo/$defaultBranch/README.md")
@@ -401,6 +427,9 @@ class OxyAgentTools(
                 appendLine("Stars: $stars | Forks: $forks | Open Issues: $openIssues | Language: $language | Branch: $defaultBranch")
                 appendLine("Description: $description")
                 appendLine("Root Files (${filesList.size}): ${filesList.joinToString(", ")}")
+                if (manifestText.isNotBlank()) {
+                    appendLine("\nMANIFEST ($manifestCandidate):\n$manifestText")
+                }
                 if (readme.isNotBlank()) {
                     appendLine("\nREADME.md:\n$readme")
                 }
@@ -569,6 +598,7 @@ class OxyAgentTools(
             .replace(Regex("<script[^>]*>.*?</script>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
             .replace(Regex("<style[^>]*>.*?</style>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
             .replace(Regex("<noscript[^>]*>.*?</noscript>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+            .replace(Regex("<(nav|header|footer|aside|svg)[^>]*>.*?</\\1>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
             .replace(Regex("<(p|div|br|li|h[1-6]|tr)[^>]*>", RegexOption.IGNORE_CASE), "\n")
             .replace(Regex("<[^>]+>"), " ")
         text = decodeHtmlEntities(text)
