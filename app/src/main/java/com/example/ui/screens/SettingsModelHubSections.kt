@@ -706,7 +706,9 @@ fun BackupAndStorageSection(
     onClearImageCache: () -> Unit,
     onClearAllModels: () -> Unit,
     onClearAllChats: () -> Unit,
-    onDismissCrashLog: () -> Unit
+    onDismissCrashLog: () -> Unit,
+    onSaveApkToDriveOrFiles: () -> Unit = {},
+    onShareApkToDrive: () -> Unit = {}
 ) {
     val clipboard = LocalClipboardManager.current
     var showConfirmClearChats by remember { mutableStateOf(false) }
@@ -723,7 +725,7 @@ fun BackupAndStorageSection(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.Storage, contentDescription = null, tint = palette.textPrimary, modifier = Modifier.size(20.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Backup, Restore & Storage", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
+                Text("Backup, APK Export & Storage", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
             }
 
             Text(
@@ -731,6 +733,40 @@ fun BackupAndStorageSection(
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.textSecondary
             )
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Button(
+                    onClick = onSaveApkToDriveOrFiles,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = palette.greenSoft,
+                        contentColor = palette.green
+                    ),
+                    shape = RoundedCornerShape(22.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("save_apk_to_drive_button")
+                ) {
+                    Icon(Icons.Rounded.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Save APK to Drive", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+
+                OutlinedButton(
+                    onClick = onShareApkToDrive,
+                    border = BorderStroke(1.dp, palette.border),
+                    shape = RoundedCornerShape(22.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("share_apk_button")
+                ) {
+                    Icon(Icons.Rounded.Share, contentDescription = null, tint = palette.textPrimary, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Share APK", color = palette.textPrimary, maxLines = 1)
+                }
+            }
 
             Row(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),

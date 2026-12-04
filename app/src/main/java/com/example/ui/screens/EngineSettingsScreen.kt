@@ -86,9 +86,12 @@ import com.example.ui.auth.onGoogleSignInClicked
 import com.example.ui.theme.OxyPalette
 import com.example.ui.theme.OxyTheme
 import com.example.viewmodel.StorageStats
+import android.content.Intent
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -206,6 +209,27 @@ fun EngineSettingsScreen(
                 } else {
                     onShowMessage("Selected backup file is empty")
                 }
+            }
+        }
+    }
+
+    val saveApkLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/vnd.android.package-archive")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val srcApk = File(context.applicationInfo.sourceDir)
+                        require(srcApk.exists() && srcApk.canRead()) { "APK source unavailable" }
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            srcApk.inputStream().use { input ->
+                                input.copyTo(out)
+                            }
+                        } ?: error("Cannot open destination")
+                    }.isSuccess
+                }
+                onShowMessage(if (ok) "OXY-4.1.apk saved to Google Drive / Files" else "Could not export APK file")
             }
         }
     }
@@ -723,6 +747,38 @@ fun EngineSettingsScreen(
                     onDismissCrashLog = {
                         OxyCrashGuard.clearLastCrash(context)
                         lastCrashLog = null
+                    },
+                    onSaveApkToDriveOrFiles = { saveApkLauncher.launch("OXY-4.1.apk") },
+                    onShareApkToDrive = {
+                        scope.launch {
+                            val shareUri = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    val srcApk = File(context.applicationInfo.sourceDir)
+                                    require(srcApk.exists() && srcApk.canRead())
+                                    val shareDir = File(context.cacheDir, "shared_apks").apply { mkdirs() }
+                                    val destApk = File(shareDir, "OXY-4.1.apk")
+                                    srcApk.inputStream().use { input ->
+                                        destApk.outputStream().use { out -> input.copyTo(out) }
+                                    }
+                                    FileProvider.getUriForFile(
+                                        context,
+                                        "${context.packageName}.fileprovider",
+                                        destApk
+                                    )
+                                }.getOrNull()
+                            }
+                            if (shareUri != null) {
+                                val intent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "application/vnd.android.package-archive"
+                                    putExtra(Intent.EXTRA_STREAM, shareUri)
+                                    putExtra(Intent.EXTRA_SUBJECT, "OXY 4.1 APK")
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                context.startActivity(Intent.createChooser(intent, "Save or Share OXY 4.1 APK"))
+                            } else {
+                                onShowMessage("APK share unavailable in this environment")
+                            }
+                        }
                     }
                 )
 

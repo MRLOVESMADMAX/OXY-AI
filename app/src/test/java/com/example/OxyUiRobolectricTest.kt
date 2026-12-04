@@ -142,5 +142,8 @@ class OxyUiRobolectricTest {
         composeTestRule.onNodeWithTag("model_hub_tab_1").performScrollTo().performClick()
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithText("SKILL.md • OXY 4.1 Frontier Spec").performScrollTo().assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("save_apk_to_drive_button").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("share_apk_button").performScrollTo().assertIsDisplayed()
     }
 }
