@@ -231,6 +231,18 @@ class OxyFirestoreRepository(
                 "attachmentSummary" to attachmentSummary?.trim()?.takeIf { it.isNotBlank() }?.take(300),
                 "traceSteps" to traceSteps.take(20).map { it.toMap() }.takeIf { it.isNotEmpty() },
                 "sources" to sources.take(20).map { it.toMap() }.takeIf { it.isNotEmpty() },
+                "branches" to if (safeRole == "assistant") {
+                    listOf(
+                        com.example.data.model.MessageBranch(
+                            content = safeContent,
+                            engineUsed = engineUsed.take(80),
+                            traceSteps = traceSteps.take(20).map { it.toMap() },
+                            sources = sources.take(20).map { it.toMap() },
+                            createdAtMs = System.currentTimeMillis()
+                        ).toMap()
+                    )
+                } else null,
+                "activeBranchIndex" to if (safeRole == "assistant") 0 else null,
                 "createdAt" to FieldValue.serverTimestamp()
             ).filterValues { it != null }
 
@@ -262,6 +274,43 @@ class OxyFirestoreRepository(
                 .document(messageId)
             docPath = docRef.path
             docRef.update(mapOf("content" to clean)).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun updateMessageBranches(
+        conversationId: String,
+        messageId: String,
+        branches: List<com.example.data.model.MessageBranch>,
+        activeBranchIndex: Int
+    ): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/conversations/$conversationId/messages/$messageId"
+        return try {
+            val uid = requireUserId()
+            require(conversationId.isNotBlank() && messageId.isNotBlank() && branches.isNotEmpty())
+            val cappedBranches = branches.takeLast(10)
+            val safeIdx = activeBranchIndex.coerceIn(0, cappedBranches.lastIndex)
+            val active = cappedBranches[safeIdx]
+            val docRef = userDoc(uid)
+                .collection("conversations")
+                .document(conversationId)
+                .collection("messages")
+                .document(messageId)
+            docPath = docRef.path
+            val payload = buildMap<String, Any> {
+                put("content", active.content.take(50000))
+                put("engineUsed", active.engineUsed.take(80))
+                put("traceSteps", active.traceSteps.take(20))
+                put("sources", active.sources.take(20))
+                put("branches", cappedBranches.map { it.toMap() })
+                put("activeBranchIndex", safeIdx)
+            }
+            docRef.update(payload).await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e

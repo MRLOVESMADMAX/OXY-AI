@@ -1,8 +1,11 @@
 package com.example.ui
 
 import android.content.Intent
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,16 +33,16 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Dns
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -52,11 +55,11 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -73,10 +76,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -100,13 +107,12 @@ import com.example.data.OxyFirestoreRepository
 import com.example.data.OxyLocalGuestRepository
 import com.example.data.OxySettingsRepository
 import com.example.data.model.Conversation
-import com.example.data.model.LocalModelFormat
-import com.example.data.model.OxyEngineMode
-import com.example.data.model.OxyOpenSourceModelSpec
 import com.example.ui.auth.signOutUser
+import com.example.ui.components.rememberGeminiGlowBrush
 import com.example.ui.screens.AgentChatScreen
 import com.example.ui.screens.AgentStudioScreen
 import com.example.ui.screens.EngineSettingsScreen
+import com.example.ui.screens.ModelPickerScreen
 import com.example.ui.theme.OxyPalette
 import com.example.ui.theme.OxyTheme
 import com.example.viewmodel.DataLoadState
@@ -114,19 +120,18 @@ import com.example.viewmodel.OxyAgentViewModel
 import kotlinx.coroutines.launch
 
 private enum class OxyDestination {
-    CHAT, STUDIO, SETTINGS
+    MODEL_PICKER, CHAT, STUDIO, SETTINGS
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OxyRootApp(
     currentUserId: String,
-    isGuestMode: Boolean,
+    isLocalAccount: Boolean,
     userEmail: String?,
     userDisplayName: String?,
     settingsRepository: OxySettingsRepository = OxySettingsRepository(LocalContext.current.applicationContext),
-    onGoogleSignInFromGuest: () -> Unit,
-    onExitGuestMode: () -> Unit,
+    onGoogleSignInFromLocal: () -> Unit,
     onSignedOut: () -> Unit
 ) {
     val palette = OxyTheme.palette
@@ -152,8 +157,8 @@ fun OxyRootApp(
         key = currentUserId,
         factory = viewModelFactory {
             initializer {
-                val repo = if (isGuestMode) {
-                    OxyLocalGuestRepository(appContext)
+                val repo = if (isLocalAccount) {
+                    OxyLocalGuestRepository(appContext, "oxy_local_${currentUserId}.json")
                 } else {
                     OxyFirestoreRepository(appContext)
                 }
@@ -173,12 +178,23 @@ fun OxyRootApp(
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var destination by remember { mutableStateOf(OxyDestination.CHAT) }
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val hasReadyOfflineModel by viewModel.hasReadyOfflineModel.collectAsStateWithLifecycle()
+
+    val shouldShowPickerFirst = remember(settings.hasCompletedInitialModelPicker, hasReadyOfflineModel, settings.onDeviceModelPath) {
+        !settings.hasCompletedInitialModelPicker && !hasReadyOfflineModel && settings.onDeviceModelPath.isBlank()
+    }
+
+    var destination by rememberSaveable(shouldShowPickerFirst) {
+        mutableStateOf(if (shouldShowPickerFirst) OxyDestination.MODEL_PICKER else OxyDestination.CHAT)
+    }
+    var hasVisitedChat by rememberSaveable(shouldShowPickerFirst) {
+        mutableStateOf(!shouldShowPickerFirst)
+    }
     var historySearch by remember { mutableStateOf("") }
     var renamingConv by remember { mutableStateOf<Conversation?>(null) }
     var showModelSwitcherSheet by remember { mutableStateOf(false) }
 
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
     val conversationsState by viewModel.conversationsState.collectAsStateWithLifecycle()
     val selectedConversationId by viewModel.selectedConversationId.collectAsStateWithLifecycle()
@@ -189,22 +205,41 @@ fun OxyRootApp(
     val personasState by viewModel.personasState.collectAsStateWithLifecycle()
     val templatesState by viewModel.templatesState.collectAsStateWithLifecycle()
     val memoriesState by viewModel.memoriesState.collectAsStateWithLifecycle()
-    val pingResult by viewModel.serverPingState.collectAsStateWithLifecycle()
-    val discoveredLocalModels by viewModel.discoveredLocalModels.collectAsStateWithLifecycle()
-    val testingConnection by viewModel.testingConnection.collectAsStateWithLifecycle()
     val installedLocalModels by viewModel.installedLocalModels.collectAsStateWithLifecycle()
     val modelDownloadProgress by viewModel.modelDownloadProgress.collectAsStateWithLifecycle()
-    val lanDiscoveredServers by viewModel.lanDiscoveredServers.collectAsStateWithLifecycle()
-    val scanningLan by viewModel.scanningLan.collectAsStateWithLifecycle()
     val followUpSuggestions by viewModel.followUpSuggestions.collectAsStateWithLifecycle()
     val latestCompletedVoiceReply by viewModel.latestCompletedVoiceReply.collectAsStateWithLifecycle()
     val storageStats by viewModel.storageStats.collectAsStateWithLifecycle()
     val speakingMessageId by ttsController.speakingMessageId.collectAsStateWithLifecycle()
+    val deviceRamInfo by viewModel.deviceRamInfo.collectAsStateWithLifecycle()
+    val appliedPatches by viewModel.appliedPatches.collectAsStateWithLifecycle()
+    val activeCanvas by viewModel.activeCanvas.collectAsStateWithLifecycle()
+    val researchBrowserState by viewModel.researchBrowserState.collectAsStateWithLifecycle()
+    val pendingLocationRequest by viewModel.pendingLocationRequest.collectAsStateWithLifecycle()
 
     LaunchedEffect(viewModel) {
         viewModel.snackbarEvents.collect { msg ->
             snackbarHostState.showSnackbar(msg)
         }
+    }
+
+    val accountTitle = remember(isLocalAccount, userDisplayName, userEmail) {
+        when {
+            !userDisplayName.isNullOrBlank() -> userDisplayName
+            !userEmail.isNullOrBlank() -> userEmail
+            isLocalAccount -> "Local Profile"
+            else -> "Account"
+        }
+    }
+
+    val performSignOut = {
+        ttsController.stop()
+        viewModel.stopStreaming()
+        signOutUser(
+            credentialManager = credentialManager,
+            scope = scope,
+            onSignOutComplete = onSignedOut
+        )
     }
 
     val allConversations = (conversationsState as? DataLoadState.Success)?.data.orEmpty()
@@ -220,6 +255,41 @@ fun OxyRootApp(
     val allMemories = (memoriesState as? DataLoadState.Success)?.data.orEmpty()
 
     when (destination) {
+        OxyDestination.MODEL_PICKER -> {
+            ModelPickerScreen(
+                settings = settings,
+                accountLabel = accountTitle,
+                installedModels = installedLocalModels,
+                downloadProgress = modelDownloadProgress,
+                canNavigateBackToChat = hasVisitedChat || settings.hasCompletedInitialModelPicker || hasReadyOfflineModel,
+                deviceRamInfo = deviceRamInfo,
+                onBackToChat = {
+                    viewModel.markInitialModelPickerCompleted()
+                    destination = OxyDestination.CHAT
+                },
+                onEnterChat = {
+                    hasVisitedChat = true
+                    viewModel.markInitialModelPickerCompleted()
+                    destination = OxyDestination.CHAT
+                },
+                onDownloadSpec = {
+                    viewModel.markInitialModelPickerCompleted()
+                    viewModel.downloadLocalModel(it)
+                },
+                onDownloadCustomUrl = {
+                    viewModel.markInitialModelPickerCompleted()
+                    viewModel.downloadCustomModelUrl(it)
+                },
+                onCancelDownload = { viewModel.cancelModelDownload() },
+                onActivateModel = {
+                    viewModel.markInitialModelPickerCompleted()
+                    viewModel.activateInstalledModel(it)
+                },
+                onDeleteModel = { viewModel.deleteInstalledModel(it) },
+                onSignOut = performSignOut
+            )
+        }
+
         OxyDestination.STUDIO -> {
             AgentStudioScreen(
                 personas = allPersonas,
@@ -234,6 +304,7 @@ fun OxyRootApp(
                 onDeletePersona = { viewModel.deletePersona(it) },
                 onUseTemplateInChat = { tpl ->
                     viewModel.applyPromptTemplate(tpl)
+                    hasVisitedChat = true
                     destination = OxyDestination.CHAT
                 },
                 onSaveTemplate = { id, title, cat, promptText, tool ->
@@ -249,57 +320,24 @@ fun OxyRootApp(
         OxyDestination.SETTINGS -> {
             EngineSettingsScreen(
                 settings = settings,
-                isGuestMode = isGuestMode,
+                isLocalAccount = isLocalAccount,
                 userEmail = userEmail,
                 userDisplayName = userDisplayName,
-                pingResult = pingResult,
-                discoveredModels = discoveredLocalModels,
-                testingConnection = testingConnection,
+                installedModelCount = installedLocalModels.size,
+                storageStats = storageStats,
                 onBack = { destination = OxyDestination.CHAT },
-                onSelectEngineMode = { viewModel.updateEngineMode(it) },
-                onSaveLocalServerConfig = { url, type, model ->
-                    viewModel.updateLocalServerConfig(url, type, model)
-                },
-                onToggleAutoFallback = { viewModel.updateAutoFallbackToCloud(it) },
-                onTestConnection = { url, type ->
-                    viewModel.testLocalServerConnection(url, type)
-                },
+                onOpenModelPicker = { destination = OxyDestination.MODEL_PICKER },
                 onUpdateTtsRate = { viewModel.updateTtsSpeechRate(it) },
                 onGoogleSignInSuccess = {
                     ttsController.stop()
                     viewModel.stopStreaming()
-                    onGoogleSignInFromGuest()
+                    onGoogleSignInFromLocal()
                 },
-                onExitGuestMode = {
-                    ttsController.stop()
-                    viewModel.stopStreaming()
-                    onExitGuestMode()
-                },
-                onSignOut = {
-                    ttsController.stop()
-                    viewModel.stopStreaming()
-                    signOutUser(
-                        credentialManager = credentialManager,
-                        scope = scope,
-                        onSignOutComplete = onSignedOut
-                    )
-                },
-                installedLocalModels = installedLocalModels,
-                modelDownloadProgress = modelDownloadProgress,
-                lanDiscoveredServers = lanDiscoveredServers,
-                scanningLan = scanningLan,
-                storageStats = storageStats,
+                onSignOut = performSignOut,
                 onSelectThemeMode = { viewModel.updateThemeMode(it) },
                 onUpdateContextLength = { viewModel.updateContextLength(it) },
                 onUpdateTemperature = { viewModel.updateTemperature(it) },
                 onUpdateMaxTokens = { viewModel.updateMaxTokens(it) },
-                onScanLanServers = { viewModel.scanLanForServers() },
-                onConnectDiscoveredServer = { viewModel.connectDiscoveredServer(it) },
-                onDownloadLocalModel = { viewModel.downloadLocalModel(it) },
-                onDownloadCustomModelUrl = { viewModel.downloadCustomModelUrl(it) },
-                onCancelModelDownload = { viewModel.cancelModelDownload() },
-                onActivateInstalledModel = { viewModel.activateInstalledModel(it) },
-                onDeleteInstalledModel = { viewModel.deleteInstalledModel(it) },
                 onExportWorkspaceBackupJson = { viewModel.exportWorkspaceBackupJson() },
                 onImportWorkspaceBackupJson = { viewModel.importWorkspaceBackupJson(it) },
                 onClearImageCache = { viewModel.clearImageCache() },
@@ -310,6 +348,10 @@ fun OxyRootApp(
         }
 
         OxyDestination.CHAT -> {
+            BackHandler(enabled = drawerState.isOpen) {
+                scope.launch { drawerState.close() }
+            }
+
             ModalNavigationDrawer(
                 drawerState = drawerState,
                 drawerContent = {
@@ -377,6 +419,28 @@ fun OxyRootApp(
                             )
 
                             SidebarNavRow(
+                                icon = Icons.Rounded.TravelExplore,
+                                label = "AI Research Browser",
+                                palette = palette,
+                                onClick = {
+                                    scope.launch { drawerState.close() }
+                                    viewModel.openResearchBrowser()
+                                },
+                                tag = "drawer_browser_button"
+                            )
+
+                            SidebarNavRow(
+                                icon = Icons.Rounded.Memory,
+                                label = "Offline Models",
+                                palette = palette,
+                                onClick = {
+                                    scope.launch { drawerState.close() }
+                                    destination = OxyDestination.MODEL_PICKER
+                                },
+                                tag = "drawer_models_button"
+                            )
+
+                            SidebarNavRow(
                                 icon = Icons.Rounded.AutoAwesome,
                                 label = "Agent Studio",
                                 palette = palette,
@@ -388,8 +452,8 @@ fun OxyRootApp(
                             )
 
                             SidebarNavRow(
-                                icon = Icons.Rounded.Dns,
-                                label = "OXY Models & Server",
+                                icon = Icons.Rounded.Tune,
+                                label = "Settings",
                                 palette = palette,
                                 onClick = {
                                     scope.launch { drawerState.close() }
@@ -404,7 +468,7 @@ fun OxyRootApp(
                             )
 
                             Text(
-                                text = if (isGuestMode) "Chats (On-Device)" else "Chats",
+                                text = if (isLocalAccount) "Chats (On-Device)" else "Chats",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = palette.textTertiary,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)
@@ -503,12 +567,6 @@ fun OxyRootApp(
 
                             HorizontalDivider(color = palette.borderSubtle)
 
-                            val accountTitle = when {
-                                isGuestMode -> "Guest Mode"
-                                !userDisplayName.isNullOrBlank() -> userDisplayName
-                                !userEmail.isNullOrBlank() -> userEmail
-                                else -> "Account"
-                            }
                             val initial = accountTitle.firstOrNull()?.uppercaseChar()?.toString() ?: "O"
 
                             Row(
@@ -565,7 +623,7 @@ fun OxyRootApp(
                     containerColor = palette.bg,
                     snackbarHost = { SnackbarHost(snackbarHostState) },
                     topBar = {
-                        Column {
+                        Column(modifier = Modifier.background(palette.bg)) {
                             CenterAlignedTopAppBar(
                                 colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
                                     containerColor = palette.bg
@@ -586,29 +644,53 @@ fun OxyRootApp(
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         modifier = Modifier
-                                            .clip(RoundedCornerShape(12.dp))
+                                            .clip(RoundedCornerShape(14.dp))
                                             .clickable { showModelSwitcherSheet = true }
                                             .padding(horizontal = 10.dp, vertical = 6.dp)
                                             .testTag("engine_badge_button")
                                     ) {
-                                        Text(
-                                            text = when (settings.engineMode) {
-                                                OxyEngineMode.LOCAL_SERVER -> "OXY 4.1"
-                                                else -> settings.engineMode.shortLabel
-                                            },
-                                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                                            color = palette.textPrimary
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    when {
+                                                        researchBrowserState.isAiBrowsing -> palette.geminiBlue
+                                                        hasReadyOfflineModel -> palette.green
+                                                        else -> palette.amber
+                                                    }
+                                                )
                                         )
-                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Spacer(modifier = Modifier.width(7.dp))
+                                        Text(
+                                            text = if (hasReadyOfflineModel) settings.activeModelDisplayName else "OXY 4.1",
+                                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
+                                            color = palette.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Spacer(modifier = Modifier.width(2.dp))
                                         Icon(
                                             imageVector = Icons.Rounded.KeyboardArrowDown,
-                                            contentDescription = "Switch model",
+                                            contentDescription = "Switch offline model or persona",
                                             tint = palette.textSecondary,
                                             modifier = Modifier.size(18.dp)
                                         )
                                     }
                                 },
                                 actions = {
+                                    IconButton(
+                                        onClick = { viewModel.openResearchBrowser() },
+                                        modifier = Modifier.testTag("top_browser_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.TravelExplore,
+                                            contentDescription = "Open AI Research Browser",
+                                            tint = if (researchBrowserState.isAiBrowsing) palette.geminiBlue else palette.textSecondary,
+                                            modifier = Modifier.size(21.dp)
+                                        )
+                                    }
+
                                     if (selectedConversationId != null) {
                                         IconButton(
                                             onClick = {
@@ -663,7 +745,11 @@ fun OxyRootApp(
                                         )
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text(
-                                            text = "Offline — On-Device & localhost (127.0.0.1) models ready",
+                                            text = if (hasReadyOfflineModel) {
+                                                "Offline mode — ${settings.activeModelDisplayName} runs on-device"
+                                            } else {
+                                                "Offline mode — select or download a .task model to chat"
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = palette.textPrimary
                                         )
@@ -681,6 +767,17 @@ fun OxyRootApp(
                         settings = settings,
                         templates = allTemplates,
                         speakingMessageId = speakingMessageId,
+                        hasReadyOfflineModel = hasReadyOfflineModel,
+                        appliedPatches = appliedPatches,
+                        activeCanvas = activeCanvas,
+                        onToggleDeepThink = { viewModel.toggleDeepThink() },
+                        onSwitchBranch = { msg, idx -> viewModel.switchMessageBranch(msg, idx) },
+                        onApplyPatch = { msgId, patch -> viewModel.applyDiffPatch(msgId, patch) },
+                        onUndoPatch = { msgId, patchId -> viewModel.undoDiffPatch(msgId, patchId) },
+                        onOpenCanvas = { msgId, lang, code -> viewModel.openCanvasArtifact(msgId, lang, code) },
+                        onUpdateCanvasCode = { code -> viewModel.updateCanvasCode(code) },
+                        onSaveCanvasEdits = { viewModel.saveCanvasEditsToChat() },
+                        onCloseCanvas = { viewModel.closeCanvas() },
                         onTextChange = { viewModel.updateComposerText(it) },
                         onVoiceResult = { viewModel.appendVoiceInput(it) },
                         onSelectToolMode = { viewModel.selectToolMode(it) },
@@ -718,6 +815,49 @@ fun OxyRootApp(
                             ttsController.speakFresh(msgId, text, settings.ttsSpeechRate, onDone)
                         },
                         onStopSpeak = { ttsController.stop() },
+                        onOpenModelSwitcher = { destination = OxyDestination.MODEL_PICKER },
+                        isOnline = isOnline,
+                        researchBrowserState = researchBrowserState,
+                        onOpenResearchBrowser = { url, title, enableWatchLive ->
+                            viewModel.openResearchBrowser(url, title, enableWatchLive)
+                        },
+                        onCloseResearchBrowser = { viewModel.closeResearchBrowser() },
+                        onToggleBrowserWatchLive = { viewModel.toggleBrowserWatchLive() },
+                        onNavigateResearchBrowser = { raw -> viewModel.navigateResearchBrowser(raw) },
+                        onBrowserPageUpdate = { url, title, isLoading, progress, canBack, canFwd, err, clearErr ->
+                            viewModel.onResearchBrowserPageUpdate(
+                                url = url,
+                                title = title,
+                                isLoading = isLoading,
+                                progress = progress,
+                                canGoBack = canBack,
+                                canGoForward = canFwd,
+                                errorMessage = err,
+                                clearError = clearErr
+                            )
+                        },
+                        onSummarizeBrowserPage = { url, title, domText ->
+                            viewModel.summarizeBrowserPage(url, title, domText)
+                        },
+                        onAskAboutBrowserPage = { url, title, domText ->
+                            viewModel.askAboutBrowserPage(url, title, domText)
+                        },
+                        onFetchBrowserReaderText = { url ->
+                            viewModel.fetchReadablePageForBrowser(url)
+                        },
+                        pendingLocationRequest = pendingLocationRequest,
+                        onResolveLocationWithGps = {
+                            viewModel.resolvePendingLocationWithGps(appContext)
+                        },
+                        onLocationPermissionDenied = {
+                            viewModel.onLocationPermissionDenied()
+                        },
+                        onSubmitManualLocationArea = { area ->
+                            viewModel.submitManualAreaForPendingLocation(area)
+                        },
+                        onDismissLocationRequest = {
+                            viewModel.dismissPendingLocationRequest()
+                        },
                         modifier = Modifier.padding(top = innerPadding.calculateTopPadding())
                     )
                 }
@@ -730,191 +870,113 @@ fun OxyRootApp(
             onDismissRequest = { showModelSwitcherSheet = false },
             containerColor = palette.sidebarBg
         ) {
-            val offlineTaskModels = installedLocalModels.filter { it.format == LocalModelFormat.MEDIAPIPE_TASK }
-            val flagshipSpec = OxyOpenSourceModelSpec.curatedDownloadableModels.firstOrNull { it.id == "qwen25_1_5b_task" }
-            val featherSpec = OxyOpenSourceModelSpec.curatedDownloadableModels.firstOrNull { it.id == "smollm_135m_task" }
-
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
                     .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "Model (${settings.contextLength / 1024}K Context)",
+                    text = "Offline .task Model (${settings.contextLength / 1024}K KV)",
                     style = MaterialTheme.typography.labelMedium,
                     color = palette.textSecondary
                 )
 
-                OxyEngineMode.entries.forEach { mode ->
-                    val selected = mode == settings.engineMode
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (selected) palette.composerBg else Color.Transparent)
-                            .clickable {
-                                viewModel.updateEngineMode(mode)
-                                showModelSwitcherSheet = false
-                            }
-                            .padding(horizontal = 12.dp, vertical = 12.dp)
+                if (installedLocalModels.isEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = palette.composerBg,
+                        border = BorderStroke(1.dp, palette.border),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             Text(
-                                text = mode.displayName,
-                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                text = "No offline .task model downloaded yet",
+                                style = MaterialTheme.typography.titleSmall,
                                 color = palette.textPrimary
                             )
                             Text(
-                                text = mode.subtitle,
+                                text = "Download an in-app model once to run 100% offline with zero cloud dependencies.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.textSecondary
                             )
-                        }
-                        if (selected) {
-                            Icon(
-                                imageVector = Icons.Rounded.Check,
-                                contentDescription = "Selected",
-                                tint = palette.green,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Button(
+                                onClick = {
+                                    showModelSwitcherSheet = false
+                                    destination = OxyDestination.MODEL_PICKER
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = palette.accentCta,
+                                    contentColor = palette.onAccentCta
+                                ),
+                                shape = RoundedCornerShape(22.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Open Model Picker")
+                            }
                         }
                     }
-                }
-
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = palette.composerBg,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+                } else {
+                    installedLocalModels.forEach { model ->
+                        val selected = settings.onDeviceModelPath == model.absolutePath
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (selected) palette.composerBg else Color.Transparent)
+                                .clickable {
+                                    viewModel.activateInstalledModel(model)
+                                    showModelSwitcherSheet = false
+                                }
+                                .padding(horizontal = 12.dp, vertical = 12.dp)
                         ) {
-                            Text(
-                                text = if (offlineTaskModels.isNotEmpty()) {
-                                    "Offline OXY Model Ready (${offlineTaskModels.first().fileName})"
-                                } else {
-                                    "Download Local OXY 4.1 Model (No Cloud)"
-                                },
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = if (offlineTaskModels.isNotEmpty()) palette.green else palette.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-
-                        val activeDownload = modelDownloadProgress
-                        if (activeDownload != null && activeDownload.isDownloading) {
-                            val total = activeDownload.totalBytes
-                            val downloaded = activeDownload.bytesDownloaded
-                            if (total > 0L) {
-                                LinearProgressIndicator(
-                                    progress = { (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) },
-                                    color = palette.green,
-                                    trackColor = palette.surfaceHigh,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            } else {
-                                LinearProgressIndicator(
-                                    color = palette.green,
-                                    trackColor = palette.surfaceHigh,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Downloading ${activeDownload.fileName}…",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = palette.textSecondary,
+                                    text = model.fileName,
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                    color = palette.textPrimary,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
+                                    overflow = TextOverflow.Ellipsis
                                 )
-                                TextButton(onClick = { viewModel.cancelModelDownload() }) {
-                                    Text("Cancel", color = palette.red)
-                                }
+                                Text(
+                                    text = if (selected) "Active offline model" else "Tap to switch",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (selected) palette.green else palette.textSecondary
+                                )
                             }
-                        } else if (offlineTaskModels.isEmpty()) {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                if (flagshipSpec != null) {
-                                    Button(
-                                        onClick = { viewModel.downloadLocalModel(flagshipSpec) },
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = palette.accentCta,
-                                            contentColor = palette.onAccentCta
-                                        ),
-                                        shape = RoundedCornerShape(18.dp),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .testTag("quick_download_oxy_flagship")
-                                    ) {
-                                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("1.5B (~1.6GB)", maxLines = 1)
-                                    }
-                                }
-                                if (featherSpec != null) {
-                                    Button(
-                                        onClick = { viewModel.downloadLocalModel(featherSpec) },
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = palette.surface,
-                                            contentColor = palette.textPrimary
-                                        ),
-                                        shape = RoundedCornerShape(18.dp),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .testTag("quick_download_oxy_feather")
-                                    ) {
-                                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("135M (~180MB)", maxLines = 1)
-                                    }
-                                }
-                            }
-                        } else {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Button(
-                                    onClick = {
-                                        viewModel.activateInstalledModel(offlineTaskModels.first())
-                                        showModelSwitcherSheet = false
-                                    },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = palette.greenSoft,
-                                        contentColor = palette.green
-                                    ),
-                                    shape = RoundedCornerShape(18.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Use Offline Model", fontWeight = FontWeight.SemiBold)
-                                }
+                            if (selected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "Selected",
+                                    tint = palette.green,
+                                    modifier = Modifier.size(18.dp)
+                                )
                             }
                         }
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            showModelSwitcherSheet = false
+                            destination = OxyDestination.MODEL_PICKER
+                        },
+                        border = BorderStroke(1.dp, palette.border),
+                        shape = RoundedCornerShape(22.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Download or Manage .task Models", color = palette.textPrimary)
                     }
                 }
 
                 HorizontalDivider(
                     color = palette.borderSubtle,
-                    modifier = Modifier.padding(vertical = 4.dp)
+                    modifier = Modifier.padding(vertical = 2.dp)
                 )
 
                 Text(
@@ -964,8 +1026,6 @@ fun OxyRootApp(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(4.dp))
-
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxWidth()
@@ -977,7 +1037,7 @@ fun OxyRootApp(
                         },
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("Local Model Hub", color = palette.textPrimary)
+                        Text("Settings", color = palette.textPrimary)
                     }
                     TextButton(
                         onClick = {

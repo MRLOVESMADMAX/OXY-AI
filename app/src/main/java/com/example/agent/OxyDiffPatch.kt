@@ -1,0 +1,425 @@
+package com.example.agent
+
+import com.example.data.model.ChatMessage
+import java.util.Locale
+
+enum class DiffLineType {
+    CONTEXT,
+    ADD,
+    DELETE
+}
+
+data class DiffLine(
+    val type: DiffLineType,
+    val oldLineNum: Int? = null,
+    val newLineNum: Int? = null,
+    val text: String
+)
+
+data class CodePatchBlock(
+    val id: String,
+    val title: String,
+    val language: String,
+    val searchSnippet: String,
+    val replaceSnippet: String,
+    val diffLines: List<DiffLine>,
+    val rawPatchBlock: String
+)
+
+data class ExtractedCodeArtifact(
+    val messageId: String,
+    val language: String,
+    val code: String
+)
+
+sealed interface PatchApplyResult {
+    data class Success(
+        val updatedMessageContent: String,
+        val updatedCodeBlock: String,
+        val previousMessageContent: String
+    ) : PatchApplyResult
+
+    data class NotMatched(val reason: String) : PatchApplyResult
+}
+
+object OxyDiffPatchEngine {
+
+    private val PATCH_INTENT_KEYWORDS = listOf(
+        "fix", "bug", "error", "crash", "patch", "issue", "broken", "doesn't work",
+        "doesnt work", "not working", "update", "modify", "change", "replace",
+        "tweak", "refactor", "debug", "wrong", "add to the code", "line "
+    )
+
+    private val NON_CODE_EXCLUSIONS = listOf(
+        "fix grammar", "fix grammer", "fix my grammar", "fix spelling", "grammar",
+        "proofread", "translate", "in hindi", "to hindi", "in english", "to english",
+        "in gujarati", "summarize", "summary", "email", "letter", "essay", "story",
+        "petrol", "bank", "atm", "hospital", "restaurant", "near me", "nearest"
+    )
+
+    private val SIMPLE_GREETINGS = setOf(
+        "hi", "hii", "hiii", "hello", "hey", "heyy", "namaste", "yo",
+        "sup", "good morning", "good evening", "good afternoon", "good night",
+        "ok", "okay", "thanks", "thank you", "bye", "hola", "haan", "thik hai"
+    )
+
+    fun isSimpleGreetingOrAck(prompt: String): Boolean {
+        val cleaned = prompt.lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (cleaned.isEmpty()) return false
+        if (cleaned in SIMPLE_GREETINGS) return true
+        val words = cleaned.split(" ")
+        return words.size <= 3 && words.firstOrNull() in SIMPLE_GREETINGS
+    }
+
+    fun findLatestCodeArtifact(history: List<ChatMessage>): ExtractedCodeArtifact? {
+        val fenceRegex = Regex("```([A-Za-z0-9_+\\-#.]*)\\n([\\s\\S]*?)```")
+        // Only look at the most recent 2 assistant messages so stale code from much earlier
+        // in the conversation doesn't hijack unrelated new tasks.
+        val recentAssistantMessages = history.asReversed().filter { it.role == "assistant" }.take(2)
+        for (msg in recentAssistantMessages) {
+            val matches = fenceRegex.findAll(msg.content).toList()
+            for (match in matches.asReversed()) {
+                val lang = match.groupValues[1].trim().ifBlank { "text" }.lowercase(Locale.US)
+                val code = match.groupValues[2].trimEnd()
+                if (lang in setOf("diff", "patch", "oxy-patch", "search-replace")) continue
+                if (code.lines().size >= 3 || code.length >= 40) {
+                    return ExtractedCodeArtifact(
+                        messageId = msg.id,
+                        language = lang,
+                        code = code
+                    )
+                }
+            }
+        }
+        return null
+    }
+
+    fun shouldUseDiffPatchPrompt(
+        userPrompt: String,
+        latestArtifact: ExtractedCodeArtifact?
+    ): Boolean {
+        if (latestArtifact == null) return false
+        val lower = userPrompt.lowercase(Locale.US).trim()
+        if (isSimpleGreetingOrAck(lower)) return false
+        if (lower.contains("from scratch") || lower.contains("rewrite everything") || lower.contains("new app")) {
+            return false
+        }
+        if (OxyPromptUnderstanding.containsAnyWordOrPhrase(lower, NON_CODE_EXCLUSIONS)) {
+            return false
+        }
+        if (OxyPromptUnderstanding.isTrueLocalPlaceQuery(lower)) {
+            return false
+        }
+        if (OxyPromptUnderstanding.tryEvaluateOfflineCalculation(userPrompt) != null) {
+            return false
+        }
+        return OxyPromptUnderstanding.containsAnyWordOrPhrase(lower, PATCH_INTENT_KEYWORDS)
+    }
+
+    fun buildPatchPromptContext(artifact: ExtractedCodeArtifact): String {
+        val numberedLines = artifact.code.lines()
+            .take(180)
+            .mapIndexed { idx, line -> "${idx + 1}: $line" }
+            .joinToString("\n")
+        return """
+            TARGET CODE (${artifact.language}) FROM PREVIOUS MESSAGE:
+            ```${artifact.language}
+            $numberedLines
+            ```
+            PATCHING RULE: Do NOT rewrite the whole file. Reply with a brief explanation of the fix followed by one or more targeted patch blocks using EXACTLY this fenced format:
+            ```oxy-patch
+            LANGUAGE: ${artifact.language}
+            <<<<<<< SEARCH
+            <exact lines from target code above to replace>
+            =======
+            <new replacement lines>
+            >>>>>>> REPLACE
+            ```
+        """.trimIndent()
+    }
+
+    fun parsePatchBlocks(markdown: String): List<CodePatchBlock> {
+        val patches = mutableListOf<CodePatchBlock>()
+
+        // 1. Parse ```oxy-patch or ```diff blocks containing <<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE
+        val searchReplaceRegex = Regex(
+            "(?:LANGUAGE:\\s*([A-Za-z0-9_+\\-#.]*)\\s*\\n)?<{5,7}\\s*SEARCH\\s*\\n([\\s\\S]*?)\\n={5,7}\\s*\\n([\\s\\S]*?)\\n>{5,7}\\s*REPLACE",
+            RegexOption.IGNORE_CASE
+        )
+        val fencedRegex = Regex("```([A-Za-z0-9_+\\-#.]*)\\n([\\s\\S]*?)(?:```|$)")
+        var blockIndex = 0
+        for (fence in fencedRegex.findAll(markdown)) {
+            val lang = fence.groupValues[1].trim().lowercase(Locale.US)
+            val body = fence.groupValues[2].trimEnd()
+            val matches = searchReplaceRegex.findAll(body).toList()
+            if (matches.isNotEmpty()) {
+                for (m in matches) {
+                    val patchLang = m.groupValues[1].trim().ifBlank {
+                        if (lang in setOf("oxy-patch", "patch", "diff", "search-replace", "")) "code" else lang
+                    }
+                    val searchPart = m.groupValues[2].trimEnd('\r')
+                    val replacePart = m.groupValues[3].trimEnd('\r')
+                    patches.add(
+                        CodePatchBlock(
+                            id = "patch_${blockIndex++}",
+                            title = "Surgical Patch • $patchLang",
+                            language = patchLang,
+                            searchSnippet = searchPart,
+                            replaceSnippet = replacePart,
+                            diffLines = computeUnifiedDiff(searchPart, replacePart),
+                            rawPatchBlock = fence.value
+                        )
+                    )
+                }
+                continue
+            }
+
+            // 2. Fallback: support standard unified ```diff blocks with --- / +++ / - / + lines
+            if (lang == "diff" || lang == "patch") {
+                val parsed = parseUnifiedDiffHunk(body, blockIndex)
+                if (parsed != null) {
+                    blockIndex++
+                    patches.add(parsed)
+                }
+            }
+        }
+
+        // 3. Also catch raw <<<<<<< SEARCH blocks emitted outside a code fence
+        if (patches.isEmpty()) {
+            for (m in searchReplaceRegex.findAll(markdown)) {
+                val patchLang = m.groupValues[1].trim().ifBlank { "code" }
+                val searchPart = m.groupValues[2].trimEnd('\r')
+                val replacePart = m.groupValues[3].trimEnd('\r')
+                patches.add(
+                    CodePatchBlock(
+                        id = "patch_${blockIndex++}",
+                        title = "Surgical Patch • $patchLang",
+                        language = patchLang,
+                        searchSnippet = searchPart,
+                        replaceSnippet = replacePart,
+                        diffLines = computeUnifiedDiff(searchPart, replacePart),
+                        rawPatchBlock = m.value
+                    )
+                )
+            }
+        }
+
+        return patches
+    }
+
+    private fun parseUnifiedDiffHunk(body: String, idx: Int): CodePatchBlock? {
+        val searchLines = mutableListOf<String>()
+        val replaceLines = mutableListOf<String>()
+        var hasDeletes = false
+        var hasAdds = false
+
+        for (line in body.lines()) {
+            when {
+                line.startsWith("---") || line.startsWith("+++") || line.startsWith("@@") -> Unit
+                line.startsWith("-") -> {
+                    hasDeletes = true
+                    searchLines.add(line.drop(1))
+                }
+                line.startsWith("+") -> {
+                    hasAdds = true
+                    replaceLines.add(line.drop(1))
+                }
+                line.startsWith(" ") -> {
+                    val ctx = line.drop(1)
+                    searchLines.add(ctx)
+                    replaceLines.add(ctx)
+                }
+            }
+        }
+        if (!hasDeletes && !hasAdds) return null
+        val searchText = searchLines.joinToString("\n")
+        val replaceText = replaceLines.joinToString("\n")
+        if (searchText.isBlank()) return null
+
+        return CodePatchBlock(
+            id = "patch_$idx",
+            title = "Unified Diff Patch",
+            language = "diff",
+            searchSnippet = searchText,
+            replaceSnippet = replaceText,
+            diffLines = computeUnifiedDiff(searchText, replaceText),
+            rawPatchBlock = body
+        )
+    }
+
+    fun computeUnifiedDiff(before: String, after: String): List<DiffLine> {
+        val a = before.lines()
+        val b = after.lines()
+        val m = a.size
+        val n = b.size
+        val dp = Array(m + 1) { IntArray(n + 1) }
+
+        for (i in m - 1 downTo 0) {
+            for (j in n - 1 downTo 0) {
+                dp[i][j] = if (a[i] == b[j]) {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    maxOf(dp[i + 1][j], dp[i][j + 1])
+                }
+            }
+        }
+
+        val out = mutableListOf<DiffLine>()
+        var i = 0
+        var j = 0
+        var oldNum = 1
+        var newNum = 1
+        while (i < m && j < n) {
+            when {
+                a[i] == b[j] -> {
+                    out.add(DiffLine(DiffLineType.CONTEXT, oldNum++, newNum++, a[i]))
+                    i++
+                    j++
+                }
+                dp[i + 1][j] >= dp[i][j + 1] -> {
+                    out.add(DiffLine(DiffLineType.DELETE, oldNum++, null, a[i]))
+                    i++
+                }
+                else -> {
+                    out.add(DiffLine(DiffLineType.ADD, null, newNum++, b[j]))
+                    j++
+                }
+            }
+        }
+        while (i < m) {
+            out.add(DiffLine(DiffLineType.DELETE, oldNum++, null, a[i++]))
+        }
+        while (j < n) {
+            out.add(DiffLine(DiffLineType.ADD, null, newNum++, b[j++]))
+        }
+        return out
+    }
+
+    fun applyPatchToCode(originalCode: String, patch: CodePatchBlock): String? {
+        val search = patch.searchSnippet
+        val replace = patch.replaceSnippet
+        if (search.isEmpty()) return null
+
+        // 1. Exact substring match
+        if (originalCode.contains(search)) {
+            return originalCode.replaceFirst(search, replace)
+        }
+
+        // 2. Normalized line-ending match
+        val normCode = originalCode.replace("\r\n", "\n")
+        val normSearch = search.replace("\r\n", "\n").trim('\n')
+        if (normSearch.isNotEmpty() && normCode.contains(normSearch)) {
+            return normCode.replaceFirst(normSearch, replace.replace("\r\n", "\n"))
+        }
+
+        // 3. Whitespace-trimmed line-sequence match (handles slight indentation differences from small LLMs)
+        val codeLines = normCode.lines()
+        val searchLines = normSearch.lines().map { it.trim() }.filterNot { it.isEmpty() }
+        if (searchLines.isEmpty()) return null
+
+        val nonBlankIndices = codeLines.mapIndexedNotNull { idx, line ->
+            if (line.trim().isNotEmpty()) idx else null
+        }
+
+        for (pos in 0..(nonBlankIndices.size - searchLines.size)) {
+            var allMatch = true
+            for (k in searchLines.indices) {
+                val lineIdx = nonBlankIndices[pos + k]
+                if (codeLines[lineIdx].trim() != searchLines[k]) {
+                    allMatch = false
+                    break
+                }
+            }
+            if (allMatch) {
+                val startLineIdx = nonBlankIndices[pos]
+                val endLineIdx = nonBlankIndices[pos + searchLines.size - 1]
+                val leadingIndent = codeLines[startLineIdx].takeWhile { it == ' ' || it == '\t' }
+                val replacementLines = replace.replace("\r\n", "\n").lines().mapIndexed { rIdx, line ->
+                    if (rIdx == 0 && leadingIndent.isNotEmpty() && !line.startsWith(leadingIndent) && line.isNotBlank()) {
+                        leadingIndent + line.trimStart()
+                    } else {
+                        line
+                    }
+                }
+                val resultLines = buildList {
+                    addAll(codeLines.subList(0, startLineIdx))
+                    addAll(replacementLines)
+                    if (endLineIdx + 1 < codeLines.size) {
+                        addAll(codeLines.subList(endLineIdx + 1, codeLines.size))
+                    }
+                }
+                return resultLines.joinToString("\n")
+            }
+        }
+        return null
+    }
+
+    fun applyPatchToMessage(
+        targetMessageContent: String,
+        patch: CodePatchBlock
+    ): PatchApplyResult {
+        val fenceRegex = Regex("```([A-Za-z0-9_+\\-#.]*)\\n([\\s\\S]*?)```")
+        val matches = fenceRegex.findAll(targetMessageContent).toList()
+
+        // Prefer matching code fences whose language matches or last code fence in message
+        val orderedMatches = matches.sortedByDescending { match ->
+            val lang = match.groupValues[1].trim().lowercase(Locale.US)
+            if (lang == patch.language.lowercase(Locale.US)) 1 else 0
+        }
+
+        for (match in orderedMatches) {
+            val lang = match.groupValues[1].trim()
+            if (lang.lowercase(Locale.US) in setOf("diff", "patch", "oxy-patch")) continue
+            val blockCode = match.groupValues[2].trimEnd()
+            val patched = applyPatchToCode(blockCode, patch)
+            if (patched != null) {
+                val rebuiltFence = "```$lang\n$patched\n```"
+                val updatedContent = targetMessageContent.replaceRange(match.range, rebuiltFence)
+                return PatchApplyResult.Success(
+                    updatedMessageContent = updatedContent,
+                    updatedCodeBlock = patched,
+                    previousMessageContent = targetMessageContent
+                )
+            }
+        }
+
+        // Fallback if message was raw code without fences
+        val direct = applyPatchToCode(targetMessageContent, patch)
+        if (direct != null) {
+            return PatchApplyResult.Success(
+                updatedMessageContent = direct,
+                updatedCodeBlock = direct,
+                previousMessageContent = targetMessageContent
+            )
+        }
+
+        return PatchApplyResult.NotMatched(
+            "Target lines in the original code changed or didn't match this patch."
+        )
+    }
+
+    fun replaceCodeBlockInMessage(
+        messageContent: String,
+        oldCode: String,
+        newCode: String
+    ): String {
+        val cleanOld = oldCode.trimEnd()
+        val cleanNew = newCode.trimEnd()
+        val fenceRegex = Regex("```([A-Za-z0-9_+\\-#.]*)\\n([\\s\\S]*?)```")
+        for (match in fenceRegex.findAll(messageContent)) {
+            val lang = match.groupValues[1].trim()
+            val body = match.groupValues[2].trimEnd()
+            if (body == cleanOld) {
+                return messageContent.replaceRange(match.range, "```$lang\n$cleanNew\n```")
+            }
+        }
+        return if (messageContent.contains(cleanOld)) {
+            messageContent.replaceFirst(cleanOld, cleanNew)
+        } else {
+            messageContent
+        }
+    }
+}

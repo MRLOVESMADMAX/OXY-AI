@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.content.ClipData
+import android.content.Intent
+import com.example.BuildConfig
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,36 +27,24 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.Logout
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.CloudDone
-import androidx.compose.material.icons.rounded.Dns
-import androidx.compose.material.icons.rounded.ErrorOutline
-import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Palette
-import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -69,16 +60,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import androidx.credentials.CredentialManager
-import com.example.agent.ServerPingResult
 import com.example.core.OxyCrashGuard
-import com.example.data.model.DiscoveredLocalServer
-import com.example.data.model.DownloadableModelSpec
-import com.example.data.model.InstalledLocalModel
-import com.example.data.model.LocalModelFormat
-import com.example.data.model.LocalServerType
-import com.example.data.model.ModelDownloadProgress
-import com.example.data.model.OxyEngineMode
 import com.example.data.model.OxyOpenSourceModelSpec
 import com.example.data.model.OxySettings
 import com.example.data.model.OxyThemeMode
@@ -86,8 +70,6 @@ import com.example.ui.auth.onGoogleSignInClicked
 import com.example.ui.theme.OxyPalette
 import com.example.ui.theme.OxyTheme
 import com.example.viewmodel.StorageStats
-import android.content.Intent
-import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -98,37 +80,20 @@ import java.util.Locale
 @Composable
 fun EngineSettingsScreen(
     settings: OxySettings,
-    isGuestMode: Boolean,
+    isLocalAccount: Boolean,
     userEmail: String?,
     userDisplayName: String?,
-    pingResult: ServerPingResult?,
-    discoveredModels: List<String>,
-    testingConnection: Boolean,
+    installedModelCount: Int = 0,
+    storageStats: StorageStats = StorageStats(),
     onBack: () -> Unit,
-    onSelectEngineMode: (OxyEngineMode) -> Unit,
-    onSaveLocalServerConfig: (String, LocalServerType, String) -> Unit,
-    onToggleAutoFallback: (Boolean) -> Unit,
-    onTestConnection: (String, LocalServerType) -> Unit,
+    onOpenModelPicker: () -> Unit = {},
     onUpdateTtsRate: (Float) -> Unit,
     onGoogleSignInSuccess: () -> Unit,
-    onExitGuestMode: () -> Unit,
     onSignOut: () -> Unit,
-    installedLocalModels: List<InstalledLocalModel> = emptyList(),
-    modelDownloadProgress: ModelDownloadProgress? = null,
-    lanDiscoveredServers: List<DiscoveredLocalServer> = emptyList(),
-    scanningLan: Boolean = false,
-    storageStats: StorageStats = StorageStats(),
     onSelectThemeMode: (OxyThemeMode) -> Unit = {},
     onUpdateContextLength: (Int) -> Unit = {},
     onUpdateTemperature: (Float) -> Unit = {},
     onUpdateMaxTokens: (Int) -> Unit = {},
-    onScanLanServers: () -> Unit = {},
-    onConnectDiscoveredServer: (DiscoveredLocalServer) -> Unit = {},
-    onDownloadLocalModel: (DownloadableModelSpec) -> Unit = {},
-    onDownloadCustomModelUrl: (String) -> Unit = {},
-    onCancelModelDownload: () -> Unit = {},
-    onActivateInstalledModel: (InstalledLocalModel) -> Unit = {},
-    onDeleteInstalledModel: (InstalledLocalModel) -> Unit = {},
     onExportWorkspaceBackupJson: suspend () -> Result<String> = { Result.success("{}") },
     onImportWorkspaceBackupJson: (String) -> Unit = {},
     onClearImageCache: () -> Unit = {},
@@ -145,12 +110,7 @@ fun EngineSettingsScreen(
 
     var signingIn by remember { mutableStateOf(false) }
     var signInError by remember { mutableStateOf<String?>(null) }
-
-    var serverUrl by remember(settings.localServerUrl) { mutableStateOf(settings.localServerUrl) }
-    var serverType by remember(settings.localServerType) { mutableStateOf(settings.localServerType) }
-    var localModel by remember(settings.localModelName) { mutableStateOf(settings.localModelName) }
     var lastCrashLog by remember { mutableStateOf(OxyCrashGuard.readLastCrash(context)) }
-
     var pendingFileContent by remember { mutableStateOf<String?>(null) }
 
     val saveTextDocumentLauncher = rememberLauncherForActivityResult(
@@ -167,7 +127,7 @@ fun EngineSettingsScreen(
                         }
                     }.isSuccess
                 }
-                onShowMessage(if (ok) "File saved to device" else "Could not write file")
+                onShowMessage(if (ok) "SKILL.md saved to device" else "Could not write file")
             }
         }
     }
@@ -213,29 +173,52 @@ fun EngineSettingsScreen(
         }
     }
 
+    val latestApkFileName = remember {
+        "OXY-${BuildConfig.VERSION_NAME}-b${BuildConfig.VERSION_CODE}.apk"
+    }
+    val latestApkSourceFile = remember(context) {
+        val publicSrc = context.applicationInfo.publicSourceDir?.let { File(it) }?.takeIf { it.exists() && it.canRead() }
+        publicSrc ?: File(context.applicationInfo.sourceDir)
+    }
+    val latestApkLabel = remember(latestApkSourceFile, latestApkFileName) {
+        val sizeBytes = runCatching { if (latestApkSourceFile.exists()) latestApkSourceFile.length() else 0L }.getOrDefault(0L)
+        if (sizeBytes > 0L) {
+            val sizeMb = String.format(java.util.Locale.US, "%.1f MB", sizeBytes / (1024.0 * 1024.0))
+            "Latest build ready: $latestApkFileName ($sizeMb)"
+        } else {
+            "Latest build ready: $latestApkFileName"
+        }
+    }
+
     val saveApkLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/vnd.android.package-archive")
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val ok = withContext(Dispatchers.IO) {
+                val exportedBytes = withContext(Dispatchers.IO) {
                     runCatching {
-                        val srcApk = File(context.applicationInfo.sourceDir)
+                        val srcApk = context.applicationInfo.publicSourceDir
+                            ?.let { File(it) }
+                            ?.takeIf { it.exists() && it.canRead() }
+                            ?: File(context.applicationInfo.sourceDir)
                         require(srcApk.exists() && srcApk.canRead()) { "APK source unavailable" }
                         context.contentResolver.openOutputStream(uri)?.use { out ->
                             srcApk.inputStream().use { input ->
-                                input.copyTo(out)
+                                input.copyTo(out, bufferSize = 64 * 1024)
                             }
+                            out.flush()
                         } ?: error("Cannot open destination")
-                    }.isSuccess
+                        srcApk.length()
+                    }.getOrNull()
                 }
-                onShowMessage(if (ok) "OXY-4.1.apk saved to Google Drive / Files" else "Could not export APK file")
+                if (exportedBytes != null && exportedBytes > 0L) {
+                    val mb = String.format(java.util.Locale.US, "%.1f MB", exportedBytes / (1024.0 * 1024.0))
+                    onShowMessage("Saved latest $latestApkFileName ($mb) to Google Drive / Files")
+                } else {
+                    onShowMessage("Could not export latest APK file")
+                }
             }
         }
-    }
-
-    val installedGgufPath = remember(installedLocalModels) {
-        installedLocalModels.firstOrNull { it.format == LocalModelFormat.GGUF }?.absolutePath
     }
 
     Scaffold(
@@ -244,7 +227,7 @@ fun EngineSettingsScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = "Models & Settings",
+                        text = "Settings",
                         style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
                         color = palette.textPrimary
                     )
@@ -274,13 +257,68 @@ fun EngineSettingsScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .widthIn(max = 760.dp)
+                    .widthIn(max = 720.dp)
                     .verticalScroll(rememberScrollState())
                     .navigationBarsPadding()
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                SectionHeader("Appearance (3-Mode Theme)", palette)
+                SectionHeader("Offline AI Model", palette)
+
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = palette.composerBg,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Rounded.Memory,
+                                contentDescription = null,
+                                tint = palette.green,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = settings.activeModelDisplayName,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = "$installedModelCount .task model(s) installed • ${settings.contextLength / 1024}K KV • 100% Offline",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.textSecondary
+                                )
+                            }
+                        }
+
+                        Button(
+                            onClick = onOpenModelPicker,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = palette.accentCta,
+                                contentColor = palette.onAccentCta
+                            ),
+                            shape = RoundedCornerShape(22.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_open_model_picker_button")
+                        ) {
+                            Text("Choose or Download Offline Model", fontWeight = FontWeight.SemiBold)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+
+                SectionHeader("Appearance", palette)
 
                 Surface(
                     shape = RoundedCornerShape(16.dp),
@@ -322,106 +360,7 @@ fun EngineSettingsScreen(
                     }
                 }
 
-                SectionHeader("AI Engine (Zero API Keys)", palette)
-
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = palette.composerBg,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column {
-                        OxyEngineMode.entries.forEachIndexed { idx, mode ->
-                            val selected = mode == settings.engineMode
-                            val icon = when (mode) {
-                                OxyEngineMode.ON_DEVICE -> Icons.Rounded.Memory
-                                OxyEngineMode.LOCAL_SERVER -> Icons.Rounded.Dns
-                                OxyEngineMode.CLOUD_PRO -> Icons.Rounded.CloudDone
-                                OxyEngineMode.CLOUD_FAST -> Icons.Rounded.FlashOn
-                            }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onSelectEngineMode(mode) }
-                                    .padding(horizontal = 14.dp, vertical = 12.dp)
-                                    .testTag("engine_option_${mode.name.lowercase()}")
-                            ) {
-                                Icon(
-                                    imageVector = icon,
-                                    contentDescription = null,
-                                    tint = if (selected) palette.accentCta else palette.textSecondary,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = mode.displayName,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = palette.textPrimary
-                                    )
-                                    Text(
-                                        text = mode.subtitle,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.textSecondary
-                                    )
-                                }
-                                RadioButton(
-                                    selected = selected,
-                                    onClick = { onSelectEngineMode(mode) },
-                                    colors = RadioButtonDefaults.colors(
-                                        selectedColor = palette.accentCta,
-                                        unselectedColor = palette.textSecondary
-                                    )
-                                )
-                            }
-                            if (idx < OxyEngineMode.entries.lastIndex) {
-                                HorizontalDivider(color = palette.borderSubtle)
-                            }
-                        }
-                    }
-                }
-
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = palette.composerBg,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Auto-fallback if local model/server is offline",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = palette.textPrimary
-                            )
-                            Text(
-                                text = if (settings.autoFallbackToCloud) {
-                                    "Uses built-in zero-key backup automatically when offline local engine isn't active"
-                                } else {
-                                    "Strict 100% Local-Only mode (never uses cloud backup)"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.textSecondary
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Switch(
-                            checked = settings.autoFallbackToCloud,
-                            onCheckedChange = onToggleAutoFallback,
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = palette.onAccentCta,
-                                checkedTrackColor = palette.accentCta,
-                                uncheckedThumbColor = palette.textSecondary,
-                                uncheckedTrackColor = palette.surfaceHigh
-                            ),
-                            modifier = Modifier.testTag("auto_fallback_switch")
-                        )
-                    }
-                }
-
-                SectionHeader("Context Size (16K Default) & Tuning", palette)
+                SectionHeader("Context Window & Tuning", palette)
 
                 ModelTuningSection(
                     settings = settings,
@@ -431,265 +370,7 @@ fun EngineSettingsScreen(
                     onUpdateMaxTokens = onUpdateMaxTokens
                 )
 
-                SectionHeader("On-Device Offline Models (Download & Run)", palette)
-
-                OnDeviceModelDownloaderSection(
-                    settings = settings,
-                    installedModels = installedLocalModels,
-                    downloadProgress = modelDownloadProgress,
-                    palette = palette,
-                    onDownloadSpec = onDownloadLocalModel,
-                    onDownloadCustomUrl = onDownloadCustomModelUrl,
-                    onCancelDownload = onCancelModelDownload,
-                    onActivateModel = onActivateInstalledModel,
-                    onDeleteModel = onDeleteInstalledModel
-                )
-
-                SectionHeader("Local Open-Source Server & Auto-Scan LAN", palette)
-
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = palette.composerBg,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = onScanLanServers,
-                            enabled = !scanningLan,
-                            border = BorderStroke(1.dp, palette.border),
-                            shape = RoundedCornerShape(22.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("scan_lan_servers_button")
-                        ) {
-                            if (scanningLan) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), color = palette.textPrimary, strokeWidth = 2.dp)
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Scanning localhost & LAN…", color = palette.textPrimary)
-                            } else {
-                                Icon(Icons.Rounded.Radar, contentDescription = null, tint = palette.green, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Auto-Scan Localhost & Wi-Fi LAN", color = palette.textPrimary)
-                            }
-                        }
-
-                        if (lanDiscoveredServers.isNotEmpty()) {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                lanDiscoveredServers.forEach { srv ->
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = palette.greenSoft,
-                                        border = BorderStroke(1.dp, palette.green.copy(alpha = 0.45f)),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable {
-                                                serverUrl = srv.url
-                                                serverType = srv.serverType
-                                                if (srv.models.isNotEmpty()) {
-                                                    localModel = srv.models.first()
-                                                }
-                                                onConnectDiscoveredServer(srv)
-                                            }
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            modifier = Modifier.padding(12.dp)
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(srv.label, style = MaterialTheme.typography.labelLarge, color = palette.textPrimary)
-                                                Text(
-                                                    text = "${srv.latencyMs}ms • ${srv.models.size} model(s)",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = palette.textSecondary
-                                                )
-                                            }
-                                            Text("Connect", style = MaterialTheme.typography.labelMedium, color = palette.green)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            LocalServerType.entries.forEach { type ->
-                                val active = type == serverType
-                                val shortPreset = when (type) {
-                                    LocalServerType.OLLAMA -> "Ollama (11434)"
-                                    LocalServerType.OPENAI_COMPAT -> "Termux llama.cpp (8080)"
-                                    LocalServerType.OXY_SERVER -> "OXY Server (8000)"
-                                }
-                                Surface(
-                                    shape = RoundedCornerShape(20.dp),
-                                    color = if (active) palette.accentCta else palette.surface,
-                                    border = BorderStroke(1.dp, if (active) palette.accentCta else palette.border),
-                                    modifier = Modifier.clickable {
-                                        serverType = type
-                                        serverUrl = type.defaultEndpointHint
-                                    }
-                                ) {
-                                    Text(
-                                        text = shortPreset,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = if (active) palette.onAccentCta else palette.textPrimary,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                                    )
-                                }
-                            }
-                        }
-
-                        OutlinedTextField(
-                            value = serverUrl,
-                            onValueChange = { serverUrl = it },
-                            label = { Text("Server Endpoint URL") },
-                            placeholder = { Text(serverType.defaultEndpointHint) },
-                            singleLine = true,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("local_server_url_input")
-                        )
-
-                        if (serverType != LocalServerType.OXY_SERVER) {
-                            OutlinedTextField(
-                                value = localModel,
-                                onValueChange = { localModel = it },
-                                label = { Text("Open-Source Model Name / Tag") },
-                                placeholder = { Text("oxy-4.1, qwen2.5:3b, llama3.2:3b") },
-                                singleLine = true,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("local_model_name_input")
-                            )
-                        }
-
-                        val quickModels = remember(discoveredModels) {
-                            (discoveredModels + listOf("oxy-4.1", "qwen2.5:3b", "qwen2.5-coder:3b", "llama3.2:3b"))
-                                .distinct()
-                        }
-                        if (serverType != LocalServerType.OXY_SERVER) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                quickModels.forEach { tag ->
-                                    val picked = tag.equals(localModel.trim(), ignoreCase = true)
-                                    Surface(
-                                        shape = RoundedCornerShape(16.dp),
-                                        color = if (picked) palette.surfaceHigh else palette.sidebarBg,
-                                        border = BorderStroke(
-                                            1.dp,
-                                            if (picked) palette.accentCta else palette.borderSubtle
-                                        ),
-                                        modifier = Modifier.clickable {
-                                            localModel = tag
-                                            onSaveLocalServerConfig(serverUrl, serverType, tag)
-                                        }
-                                    ) {
-                                        Text(
-                                            text = tag,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = if (picked) palette.textPrimary else palette.textSecondary,
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Button(
-                                onClick = {
-                                    onSaveLocalServerConfig(serverUrl, serverType, localModel)
-                                    onSelectEngineMode(OxyEngineMode.LOCAL_SERVER)
-                                },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = palette.accentCta,
-                                    contentColor = palette.onAccentCta
-                                ),
-                                shape = RoundedCornerShape(24.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("Save & Activate", fontWeight = FontWeight.SemiBold)
-                            }
-
-                            OutlinedButton(
-                                onClick = { onTestConnection(serverUrl, serverType) },
-                                enabled = !testingConnection,
-                                border = BorderStroke(1.dp, palette.border),
-                                shape = RoundedCornerShape(24.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("test_connection_button")
-                            ) {
-                                if (testingConnection) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        color = palette.textPrimary,
-                                        strokeWidth = 2.dp
-                                    )
-                                } else {
-                                    Icon(
-                                        Icons.Rounded.NetworkCheck,
-                                        contentDescription = null,
-                                        tint = palette.textPrimary,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Ping Endpoint", color = palette.textPrimary)
-                                }
-                            }
-                        }
-
-                        if (pingResult != null) {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = if (pingResult.reachable) palette.greenSoft else palette.redContainer,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(12.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = if (pingResult.reachable) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
-                                        contentDescription = null,
-                                        tint = if (pingResult.reachable) palette.green else palette.red,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = pingResult.message,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.textPrimary
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                SectionHeader("OXY 4.1 Model Hub (by ${OxyOpenSourceModelSpec.CREATOR_HANDLE})", palette)
-
-                OxyModelHubExportSection(
-                    settings = settings,
-                    installedGgufPath = installedGgufPath,
-                    palette = palette,
-                    onSaveScriptFile = { suggestedName, content ->
-                        pendingFileContent = content
-                        saveTextDocumentLauncher.launch(suggestedName)
-                    }
-                )
-
-                SectionHeader("Voice & Hinglish Read-Aloud", palette)
+                SectionHeader("Voice & Read-Aloud", palette)
 
                 Surface(
                     shape = RoundedCornerShape(16.dp),
@@ -710,7 +391,7 @@ fun EngineSettingsScreen(
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Read-Aloud Speed", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
+                                Text("Speech Speed", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
                             }
                             Text(
                                 text = String.format(Locale.US, "%.1fx", settings.ttsSpeechRate),
@@ -731,6 +412,17 @@ fun EngineSettingsScreen(
                     }
                 }
 
+                SectionHeader("Agent Spec (${OxyOpenSourceModelSpec.CREATOR_HANDLE})", palette)
+
+                OxySkillSpecSection(
+                    settings = settings,
+                    palette = palette,
+                    onSaveSpecFile = { suggestedName, content ->
+                        pendingFileContent = content
+                        saveTextDocumentLauncher.launch(suggestedName)
+                    }
+                )
+
                 SectionHeader("Data Management & Diagnostics", palette)
 
                 BackupAndStorageSection(
@@ -748,17 +440,28 @@ fun EngineSettingsScreen(
                         OxyCrashGuard.clearLastCrash(context)
                         lastCrashLog = null
                     },
-                    onSaveApkToDriveOrFiles = { saveApkLauncher.launch("OXY-4.1.apk") },
+                    latestApkLabel = latestApkLabel,
+                    onSaveApkToDriveOrFiles = { saveApkLauncher.launch(latestApkFileName) },
                     onShareApkToDrive = {
                         scope.launch {
                             val shareUri = withContext(Dispatchers.IO) {
                                 runCatching {
-                                    val srcApk = File(context.applicationInfo.sourceDir)
-                                    require(srcApk.exists() && srcApk.canRead())
+                                    val srcApk = context.applicationInfo.publicSourceDir
+                                        ?.let { File(it) }
+                                        ?.takeIf { it.exists() && it.canRead() }
+                                        ?: File(context.applicationInfo.sourceDir)
+                                    require(srcApk.exists() && srcApk.canRead()) { "APK source unavailable" }
                                     val shareDir = File(context.cacheDir, "shared_apks").apply { mkdirs() }
-                                    val destApk = File(shareDir, "OXY-4.1.apk")
+                                    // Purge any older cached APK files so only the latest build is shared.
+                                    shareDir.listFiles()?.forEach { oldFile ->
+                                        runCatching { oldFile.delete() }
+                                    }
+                                    val destApk = File(shareDir, latestApkFileName)
                                     srcApk.inputStream().use { input ->
-                                        destApk.outputStream().use { out -> input.copyTo(out) }
+                                        destApk.outputStream().use { out ->
+                                            input.copyTo(out, bufferSize = 64 * 1024)
+                                            out.flush()
+                                        }
                                     }
                                     FileProvider.getUriForFile(
                                         context,
@@ -771,10 +474,11 @@ fun EngineSettingsScreen(
                                 val intent = Intent(Intent.ACTION_SEND).apply {
                                     type = "application/vnd.android.package-archive"
                                     putExtra(Intent.EXTRA_STREAM, shareUri)
-                                    putExtra(Intent.EXTRA_SUBJECT, "OXY 4.1 APK")
+                                    putExtra(Intent.EXTRA_SUBJECT, "OXY ${BuildConfig.VERSION_NAME} Latest APK")
+                                    clipData = ClipData.newUri(context.contentResolver, latestApkFileName, shareUri)
                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
-                                context.startActivity(Intent.createChooser(intent, "Save or Share OXY 4.1 APK"))
+                                context.startActivity(Intent.createChooser(intent, "Save or Share $latestApkFileName"))
                             } else {
                                 onShowMessage("APK share unavailable in this environment")
                             }
@@ -782,7 +486,7 @@ fun EngineSettingsScreen(
                     }
                 )
 
-                SectionHeader(if (isGuestMode) "Guest Session (On-Device)" else "Account", palette)
+                SectionHeader(if (isLocalAccount) "Local Account" else "Google Account", palette)
 
                 Surface(
                     shape = RoundedCornerShape(16.dp),
@@ -793,15 +497,15 @@ fun EngineSettingsScreen(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        if (isGuestMode) {
+                        if (isLocalAccount) {
                             Column {
                                 Text(
-                                    text = "Guest Mode (No Login)",
+                                    text = userDisplayName?.takeIf { it.isNotBlank() } ?: "Offline Builder",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = palette.textPrimary
                                 )
                                 Text(
-                                    text = "Chats, personas & memory are stored privately on your phone. Sign in with Google anytime to sync across devices.",
+                                    text = "Private local profile on this device. Optional Google Sign-In backs up chats & personas.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.textSecondary
                                 )
@@ -851,14 +555,16 @@ fun EngineSettingsScreen(
                                 }
                             }
                             OutlinedButton(
-                                onClick = onExitGuestMode,
-                                border = BorderStroke(1.dp, palette.border),
+                                onClick = onSignOut,
+                                border = BorderStroke(1.dp, palette.red.copy(alpha = 0.55f)),
                                 shape = RoundedCornerShape(24.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .testTag("exit_guest_mode_button")
+                                    .testTag("sign_out_button")
                             ) {
-                                Text("Back to Welcome Screen", color = palette.textSecondary)
+                                Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, tint = palette.red, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Switch Account / Sign Out", color = palette.red)
                             }
                         } else {
                             Column {
@@ -868,7 +574,7 @@ fun EngineSettingsScreen(
                                     color = palette.textPrimary
                                 )
                                 Text(
-                                    text = userEmail ?: "Synced with Cloud",
+                                    text = userEmail ?: "Workspace backup active",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = palette.textSecondary
                                 )
@@ -890,7 +596,7 @@ fun EngineSettingsScreen(
                 }
 
                 Text(
-                    text = "OXY 4.1 Open-Source AI • Created by MR_GAMING1141",
+                    text = "OXY 4.1 Offline AI • Created by ${OxyOpenSourceModelSpec.CREATOR_HANDLE}",
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.textTertiary,
                     modifier = Modifier

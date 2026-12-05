@@ -8,26 +8,34 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.PersonOutline
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -57,6 +65,7 @@ import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CoroutineScope
@@ -72,11 +81,11 @@ fun attemptAutoSignIn(
     onUnauthenticated: () -> Unit,
     scope: CoroutineScope
 ) {
-    if (com.google.firebase.FirebaseApp.getApps(context).isEmpty()) {
+    if (FirebaseApp.getApps(context).isEmpty()) {
         onUnauthenticated()
         return
     }
-    if (Firebase.auth.currentUser != null) {
+    if (runCatching { Firebase.auth.currentUser }.getOrNull() != null) {
         onAuthSuccess()
         return
     }
@@ -141,7 +150,7 @@ fun onGoogleSignInClicked(
                 onAuthError("Unexpected credential type received.")
             }
         } catch (e: GetCredentialCancellationException) {
-            Log.w("Auth", "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
+            Log.w("Auth", "Google Sign-In cancelled: ${e.message}", e)
             onAuthCancelled()
         } catch (e: Exception) {
             Log.e("Auth", "Google Sign-In failed", e)
@@ -162,7 +171,7 @@ fun signOutUser(
             } catch (e: Exception) {
                 Log.w("Auth", "Failed to clear credential state: ${e.message}")
             } finally {
-                Firebase.auth.signOut()
+                runCatching { Firebase.auth.signOut() }
                 onSignOutComplete()
             }
         }
@@ -171,15 +180,19 @@ fun signOutUser(
 
 @Composable
 fun AuthScreen(
-    onAuthSuccess: () -> Unit,
-    onContinueAsGuest: () -> Unit
+    savedLocalName: String = "",
+    onLocalAccountSignIn: (String) -> Unit,
+    onGoogleSignInSuccess: () -> Unit
 ) {
     val palette = OxyTheme.palette
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
-    var isLoading by remember { mutableStateOf(false) }
+    var localDisplayName by remember(savedLocalName) {
+        mutableStateOf(savedLocalName.ifBlank { "" })
+    }
+    var isGoogleLoading by remember { mutableStateOf(false) }
     var checkingAutoSignIn by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
@@ -189,7 +202,7 @@ fun AuthScreen(
             credentialManager = credentialManager,
             onAuthSuccess = {
                 checkingAutoSignIn = false
-                onAuthSuccess()
+                onGoogleSignInSuccess()
             },
             onUnauthenticated = {
                 checkingAutoSignIn = false
@@ -203,13 +216,15 @@ fun AuthScreen(
             .fillMaxSize()
             .background(palette.bg)
             .statusBarsPadding()
-            .navigationBarsPadding(),
+            .navigationBarsPadding()
+            .imePadding(),
         contentAlignment = Alignment.Center
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 480.dp)
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp, vertical = 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
@@ -218,19 +233,19 @@ fun AuthScreen(
 
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Surface(
                     shape = CircleShape,
                     color = palette.accentCta,
-                    modifier = Modifier.size(56.dp)
+                    modifier = Modifier.size(60.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Rounded.AutoAwesome,
                             contentDescription = "OXY 4.1",
                             tint = palette.onAccentCta,
-                            modifier = Modifier.size(28.dp)
+                            modifier = Modifier.size(30.dp)
                         )
                     }
                 }
@@ -244,114 +259,185 @@ fun AuthScreen(
                 )
 
                 Text(
-                    text = "Open-source AI by MR_GAMING1141",
+                    text = "Open-source offline AI by MR_GAMING1141",
                     style = MaterialTheme.typography.bodyMedium,
                     color = palette.textSecondary,
                     textAlign = TextAlign.Center
                 )
             }
 
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+            Spacer(modifier = Modifier.height(24.dp))
+
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = palette.composerBg,
+                border = BorderStroke(1.dp, palette.border),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                if (errorMessage != null) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = palette.redContainer,
-                        border = BorderStroke(1.dp, palette.red.copy(alpha = 0.4f)),
-                        modifier = Modifier.fillMaxWidth()
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "Sign in to choose your AI model",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = palette.textPrimary
+                        )
+                        Text(
+                            text = "Create or resume a private local account on your phone, or sign in with Google for workspace backup.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textSecondary
+                        )
+                    }
+
+                    if (errorMessage != null) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.redContainer,
+                            border = BorderStroke(1.dp, palette.red.copy(alpha = 0.4f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = errorMessage!!,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textPrimary,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = localDisplayName,
+                        onValueChange = {
+                            localDisplayName = it.take(40)
+                            errorMessage = null
+                        },
+                        label = { Text("Local Account Name") },
+                        placeholder = { Text("Offline Builder") },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.PersonOutline,
+                                contentDescription = null,
+                                tint = palette.textSecondary
+                            )
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = palette.accentCta,
+                            unfocusedBorderColor = palette.border,
+                            focusedTextColor = palette.textPrimary,
+                            unfocusedTextColor = palette.textPrimary,
+                            focusedLabelColor = palette.accentCta,
+                            unfocusedLabelColor = palette.textSecondary
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("local_account_name_input")
+                    )
+
+                    Button(
+                        onClick = {
+                            onLocalAccountSignIn(localDisplayName.ifBlank { "Offline Builder" })
+                        },
+                        enabled = !isGoogleLoading,
+                        shape = RoundedCornerShape(26.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.accentCta,
+                            contentColor = palette.onAccentCta
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .testTag("local_account_sign_in_button")
                     ) {
                         Text(
-                            text = errorMessage!!,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.textPrimary,
-                            modifier = Modifier.padding(12.dp)
+                            text = if (savedLocalName.isNotBlank() && localDisplayName.trim() == savedLocalName.trim()) {
+                                "Continue as $savedLocalName"
+                            } else {
+                                stringResource(R.string.continue_local_account)
+                            },
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                         )
                     }
-                }
 
-                Button(
-                    onClick = onContinueAsGuest,
-                    enabled = !isLoading,
-                    shape = RoundedCornerShape(28.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = palette.accentCta,
-                        contentColor = palette.onAccentCta
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
-                        .testTag("continue_as_guest_button")
-                ) {
-                    Text(
-                        text = stringResource(R.string.continue_as_guest),
-                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
-                    )
-                }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        HorizontalDivider(color = palette.borderSubtle, modifier = Modifier.weight(1f))
+                        Text(
+                            text = "or",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textTertiary,
+                            modifier = Modifier.padding(horizontal = 12.dp)
+                        )
+                        HorizontalDivider(color = palette.borderSubtle, modifier = Modifier.weight(1f))
+                    }
 
-                OutlinedButton(
-                    onClick = {
-                        errorMessage = null
-                        isLoading = true
-                        onGoogleSignInClicked(
-                            context = context,
-                            credentialManager = credentialManager,
-                            onAuthSuccess = {
-                                isLoading = false
-                                onAuthSuccess()
-                            },
-                            onAuthError = { msg ->
-                                isLoading = false
-                                errorMessage = msg
-                            },
-                            scope = scope,
-                            onAuthCancelled = {
-                                isLoading = false
-                            }
-                        )
-                    },
-                    enabled = !isLoading && !checkingAutoSignIn,
-                    shape = RoundedCornerShape(28.dp),
-                    border = BorderStroke(1.dp, palette.border),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = palette.composerBg,
-                        contentColor = palette.textPrimary
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
-                        .testTag("google_sign_in_button")
-                ) {
-                    if (isLoading || checkingAutoSignIn) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            color = palette.textPrimary,
-                            strokeWidth = 2.dp
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = if (checkingAutoSignIn) "Checking account…" else "Signing in…",
-                            style = MaterialTheme.typography.titleSmall
-                        )
-                    } else {
-                        Text(
-                            text = stringResource(R.string.sign_in_google),
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium)
-                        )
+                    OutlinedButton(
+                        onClick = {
+                            errorMessage = null
+                            isGoogleLoading = true
+                            onGoogleSignInClicked(
+                                context = context,
+                                credentialManager = credentialManager,
+                                onAuthSuccess = {
+                                    isGoogleLoading = false
+                                    onGoogleSignInSuccess()
+                                },
+                                onAuthError = { msg ->
+                                    isGoogleLoading = false
+                                    errorMessage = msg
+                                },
+                                scope = scope,
+                                onAuthCancelled = {
+                                    isGoogleLoading = false
+                                }
+                            )
+                        },
+                        enabled = !isGoogleLoading && !checkingAutoSignIn,
+                        shape = RoundedCornerShape(26.dp),
+                        border = BorderStroke(1.dp, palette.border),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = palette.surface,
+                            contentColor = palette.textPrimary
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .testTag("google_sign_in_button")
+                    ) {
+                        if (isGoogleLoading || checkingAutoSignIn) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                color = palette.textPrimary,
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = if (checkingAutoSignIn) "Checking session…" else "Signing in…",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                        } else {
+                            Text(
+                                text = stringResource(R.string.sign_in_google),
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium)
+                            )
+                        }
                     }
                 }
-
-                Spacer(modifier = Modifier.height(4.dp))
-
-                Text(
-                    text = "Local open-source models (16K context) • Zero API keys",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.textTertiary,
-                    textAlign = TextAlign.Center
-                )
             }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Text(
+                text = "100% offline .task AI models • Zero cloud AI • Zero API keys",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.textTertiary,
+                textAlign = TextAlign.Center
+            )
         }
     }
 }

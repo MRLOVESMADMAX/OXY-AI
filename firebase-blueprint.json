@@ -28,6 +28,8 @@
         "attachmentSummary": { "type": "string", "description": "Optional summary of attached image or code/text file." },
         "traceSteps": { "type": "array", "description": "Optional list of agent reasoning and tool execution step maps (max 20)." },
         "sources": { "type": "array", "description": "Optional list of cited web/GitHub source maps (max 20)." },
+        "branches": { "type": "array", "description": "Optional list of regenerated assistant response branch maps (max 10)." },
+        "activeBranchIndex": { "type": "integer", "description": "Active selected branch index (0-9)." },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
       },
       "required": ["userId", "role", "content", "toolMode", "engineUsed", "createdAt"]

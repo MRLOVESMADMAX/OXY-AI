@@ -56,6 +56,8 @@ service cloud.firestore {
              (!('attachmentSummary' in data) || data.attachmentSummary == null || (data.attachmentSummary is string && data.attachmentSummary.size() <= 300)) &&
              (!('traceSteps' in data) || data.traceSteps == null || (data.traceSteps is list && data.traceSteps.size() <= 20 && (data.traceSteps.size() == 0 || data.traceSteps[0] is map))) &&
              (!('sources' in data) || data.sources == null || (data.sources is list && data.sources.size() <= 20 && (data.sources.size() == 0 || data.sources[0] is map))) &&
+             (!('branches' in data) || data.branches == null || (data.branches is list && data.branches.size() <= 10 && (data.branches.size() == 0 || data.branches[0] is map))) &&
+             (!('activeBranchIndex' in data) || data.activeBranchIndex == null || (data.activeBranchIndex is int && data.activeBranchIndex >= 0 && data.activeBranchIndex < 10)) &&
              data.createdAt is timestamp && data.createdAt <= request.time;
     }
 
@@ -114,7 +116,7 @@ service cloud.firestore {
                          isValidId(conversationId) &&
                          isValidId(messageId) &&
                          incoming().keys().hasAll(['userId', 'role', 'content', 'toolMode', 'engineUsed', 'createdAt']) &&
-                         incoming().keys().hasOnly(['userId', 'role', 'content', 'toolMode', 'engineUsed', 'attachmentSummary', 'traceSteps', 'sources', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'role', 'content', 'toolMode', 'engineUsed', 'attachmentSummary', 'traceSteps', 'sources', 'branches', 'activeBranchIndex', 'createdAt']) &&
                          isValidMessage(incoming(), userId);
 
         allow update: if isOwner(userId) &&
@@ -124,7 +126,7 @@ service cloud.firestore {
                          incoming().userId == existing().userId &&
                          incoming().role == existing().role &&
                          incoming().createdAt == existing().createdAt &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['content', 'engineUsed', 'traceSteps', 'sources']);
+                         incoming().diff(existing()).affectedKeys().hasOnly(['content', 'engineUsed', 'traceSteps', 'sources', 'branches', 'activeBranchIndex']);
       }
     }
 

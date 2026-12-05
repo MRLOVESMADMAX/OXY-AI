@@ -48,10 +48,12 @@ import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
@@ -77,6 +79,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -92,21 +95,26 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.agent.CodePatchBlock
+import com.example.agent.OxyDiffPatchEngine
 import com.example.data.model.AgentTraceStep
 import com.example.data.model.CitedSource
 import com.example.data.model.TraceStepStatus
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.OxyPalette
 import com.example.ui.theme.OxyTheme
+import com.example.viewmodel.AppliedPatchSnapshot
 import java.util.Locale
 
 internal sealed interface MarkdownBlock {
     data class TextBlock(val text: String) : MarkdownBlock
     data class CodeBlock(val language: String, val code: String) : MarkdownBlock
+    data class PatchBlock(val patch: CodePatchBlock) : MarkdownBlock
     data class TableBlock(val headers: List<String>, val rows: List<List<String>>) : MarkdownBlock
 }
 
-internal fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
+internal fun parseMarkdownBlocks(rawInput: String): List<MarkdownBlock> {
+    val raw = com.example.agent.OxyOnDeviceRunner.sanitizeEscapedModelOutput(rawInput)
     val result = mutableListOf<MarkdownBlock>()
     val regex = Regex("```([A-Za-z0-9_+\\-#.]*)\\n([\\s\\S]*?)(?:```|$)")
     var cursor = 0
@@ -119,7 +127,24 @@ internal fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
         }
         val lang = match.groupValues[1].trim().ifBlank { "text" }
         val code = match.groupValues[2].trimEnd()
-        result.add(MarkdownBlock.CodeBlock(language = lang, code = code))
+        val parsedPatches = if (lang.lowercase(Locale.US) in setOf("oxy-patch", "patch", "diff", "search-replace") ||
+            code.contains("<<<<<<< SEARCH", ignoreCase = true)
+        ) {
+            OxyDiffPatchEngine.parsePatchBlocks(match.value)
+        } else {
+            emptyList()
+        }
+        if (parsedPatches.isNotEmpty()) {
+            parsedPatches.forEachIndexed { localIdx, patch ->
+                result.add(
+                    MarkdownBlock.PatchBlock(
+                        patch.copy(id = "patch_${result.size}_$localIdx")
+                    )
+                )
+            }
+        } else if (code.isNotBlank()) {
+            result.add(MarkdownBlock.CodeBlock(language = lang, code = code))
+        }
         cursor = match.range.last + 1
     }
     if (cursor < raw.length) {
@@ -183,7 +208,7 @@ private fun parseTableRowCells(line: String): List<String> {
     return trimmed.split("|").map { it.trim() }
 }
 
-private fun isHtmlPreviewable(language: String, code: String): Boolean {
+internal fun isHtmlPreviewable(language: String, code: String): Boolean {
     val l = language.lowercase()
     if (l in listOf("html", "htm", "svg")) return true
     val trimmed = code.trimStart().lowercase()
@@ -289,7 +314,12 @@ fun RichMarkdownContent(
     onCopyCode: (String) -> Unit,
     onShareCode: (String) -> Unit,
     onPreviewHtml: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    messageId: String = "",
+    appliedPatches: Map<String, AppliedPatchSnapshot> = emptyMap(),
+    onApplyPatch: (CodePatchBlock) -> Unit = {},
+    onUndoPatch: (String) -> Unit = {},
+    onOpenCanvas: (language: String, code: String) -> Unit = { _, _ -> }
 ) {
     val palette = OxyTheme.palette
     val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
@@ -308,6 +338,16 @@ fun RichMarkdownContent(
                 is MarkdownBlock.TableBlock -> {
                     MarkdownTableCard(table = block, palette = palette)
                 }
+                is MarkdownBlock.PatchBlock -> {
+                    val patchKey = "${messageId}_${block.patch.id}"
+                    DiffPatchPreviewCard(
+                        patch = block.patch,
+                        appliedSnapshot = appliedPatches[patchKey],
+                        onApplyPatch = { onApplyPatch(block.patch) },
+                        onUndoPatch = { onUndoPatch(block.patch.id) },
+                        palette = palette
+                    )
+                }
                 is MarkdownBlock.CodeBlock -> {
                     CodeStudioCard(
                         language = block.language,
@@ -316,6 +356,7 @@ fun RichMarkdownContent(
                         onCopy = { onCopyCode(block.code) },
                         onShare = { onShareCode(block.code) },
                         onPreviewHtml = { onPreviewHtml(block.code) },
+                        onOpenCanvas = { onOpenCanvas(block.language, block.code) },
                         cardIndex = idx,
                         palette = palette
                     )
@@ -605,6 +646,7 @@ private fun CodeStudioCard(
     onCopy: () -> Unit,
     onShare: () -> Unit,
     onPreviewHtml: () -> Unit,
+    onOpenCanvas: () -> Unit,
     cardIndex: Int,
     palette: OxyPalette
 ) {
@@ -633,8 +675,29 @@ private fun CodeStudioCard(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clickable(onClick = onOpenCanvas)
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                            .testTag("open_canvas_button_$cardIndex")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Edit,
+                            contentDescription = "Open in Canvas",
+                            tint = Color(0xFF60A5FA),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text(
+                            text = "Canvas",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White
+                        )
+                    }
+
                     if (canPreviewHtml) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -673,7 +736,7 @@ private fun CodeStudioCard(
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = "Copy code",
+                            text = "Copy",
                             style = MaterialTheme.typography.labelSmall,
                             color = Color(0xFFB3B9C5)
                         )
@@ -852,7 +915,10 @@ fun AgentTraceAccordion(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun CitedSourcesRow(sources: List<CitedSource>) {
+fun CitedSourcesRow(
+    sources: List<CitedSource>,
+    onOpenUrl: ((url: String, title: String) -> Unit)? = null
+) {
     if (sources.isEmpty()) return
     val context = LocalContext.current
     val palette = OxyTheme.palette
@@ -861,30 +927,39 @@ fun CitedSourcesRow(sources: List<CitedSource>) {
         verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier.padding(top = 4.dp)
     ) {
-        sources.forEach { src ->
+        sources.forEachIndexed { idx, src ->
+            val isMapChip = src.url.contains("openstreetmap.org", ignoreCase = true) ||
+                src.url.contains("maps.google", ignoreCase = true) ||
+                src.url.contains("google.com/maps", ignoreCase = true)
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = palette.surface,
                 border = BorderStroke(1.dp, palette.borderSubtle),
-                modifier = Modifier.clickable {
-                    runCatching {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(src.url)))
+                modifier = Modifier
+                    .clickable {
+                        if (onOpenUrl != null) {
+                            onOpenUrl(src.url, src.title)
+                        } else {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(src.url)))
+                            }
+                        }
                     }
-                }
+                    .testTag("cited_source_chip_$idx")
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Language,
-                        contentDescription = "Open source",
-                        tint = palette.textSecondary,
-                        modifier = Modifier.size(13.dp)
+                        imageVector = if (isMapChip) Icons.Rounded.LocationOn else Icons.Rounded.Language,
+                        contentDescription = if (isMapChip) "Open map location in Research Browser" else "Open source in Research Browser",
+                        tint = palette.geminiBlue,
+                        modifier = Modifier.size(14.dp)
                     )
                     Spacer(modifier = Modifier.width(5.dp))
                     Text(
-                        text = src.title.ifBlank { src.url }.take(32),
+                        text = src.title.ifBlank { src.url }.take(34),
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.textPrimary,
                         maxLines = 1,
@@ -902,6 +977,32 @@ internal object OxyWebViewRuntime {
 
     @Volatile
     var rendererCrashCount: Int = 0
+
+    @Volatile
+    var browserCrashDetected: Boolean = false
+
+    private val destroyedViews = java.util.Collections.newSetFromMap(
+        java.util.WeakHashMap<WebView, Boolean>()
+    )
+
+    fun safeDestroyWebView(target: WebView?) {
+        if (target == null) return
+        val shouldDestroy = synchronized(destroyedViews) {
+            destroyedViews.add(target)
+        }
+        if (!shouldDestroy) return
+        runCatching {
+            target.stopLoading()
+            target.onPause()
+            target.webChromeClient = null
+            target.webViewClient = WebViewClient()
+            target.clearHistory()
+            target.clearCache(true)
+            (target.parent as? ViewGroup)?.removeView(target)
+            target.removeAllViews()
+            target.destroy()
+        }
+    }
 }
 
 internal fun isAllowedHtmlPreviewUrl(url: String): Boolean {
@@ -918,9 +1019,37 @@ internal fun buildSafeHtmlPreviewDocument(rawHtml: String): String {
     if (sanitized.isEmpty()) {
         return "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head><body style=\"font-family:sans-serif;padding:16px;color:#333;\"><p>Empty HTML snippet.</p></body></html>"
     }
-    val lower = sanitized.lowercase(Locale.US)
+
+    // Strip external relative stylesheet/script tags that cannot resolve inside an offline sandbox WebView
+    val cleanedExternalRefs = sanitized
+        .replace(Regex("""<link[^>]+rel=["']?stylesheet["']?[^>]*>""", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("""<script[^>]+src=["'][^"']+["'][^>]*>\s*</script>""", RegexOption.IGNORE_CASE), "")
+
+    val hasInlineStyle = cleanedExternalRefs.contains("<style", ignoreCase = true)
+    val fallbackCss = """
+        <style data-oxy-fallback>
+        :where(*) { box-sizing: border-box; }
+        :where(html, body) { margin: 0; padding: 16px; min-height: 100vh; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; display: flex; align-items: center; justify-content: center; }
+        :where(.calculator, .container, .card, main) { width: 100%; max-width: 360px; background: #1e293b; border: 1px solid #334155; border-radius: 18px; padding: 16px; box-shadow: 0 14px 36px rgba(0,0,0,0.4); }
+        :where(.calculator) { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+        :where(.calculator input, #display) { grid-column: 1 / -1; width: 100%; padding: 14px 12px; font-size: 1.5rem; text-align: right; border-radius: 12px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; margin-bottom: 6px; }
+        :where(button) { padding: 14px 10px; font-size: 1rem; font-weight: 600; border-radius: 12px; border: 1px solid #334155; background: #334155; color: #f8fafc; cursor: pointer; }
+        :where(button:active) { opacity: 0.82; transform: scale(0.98); }
+        :where(input, textarea, select) { width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; }
+        </style>
+    """.trimIndent()
+
+    val lower = cleanedExternalRefs.lowercase(Locale.US)
     if (lower.startsWith("<!doctype") || lower.startsWith("<html")) {
-        return sanitized
+        return if (!hasInlineStyle) {
+            if (cleanedExternalRefs.contains("</head>", ignoreCase = true)) {
+                cleanedExternalRefs.replaceFirst(Regex("</head>", RegexOption.IGNORE_CASE), "$fallbackCss\n</head>")
+            } else {
+                cleanedExternalRefs.replaceFirst(Regex("<body", RegexOption.IGNORE_CASE), "<head>$fallbackCss</head><body")
+            }
+        } else {
+            cleanedExternalRefs
+        }
     }
     return """
         <!doctype html>
@@ -928,16 +1057,16 @@ internal fun buildSafeHtmlPreviewDocument(rawHtml: String): String {
         <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        $fallbackCss
         <style>
-        html, body { margin: 0; padding: 12px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #111827; background: #ffffff; box-sizing: border-box; }
         svg { max-width: 100%; height: auto; display: block; }
         </style>
         </head>
         <body>
-        $sanitized
+        $cleanedExternalRefs
         </body>
         </html>
-    """.trimIndent()
+    """.trimIndent().trim()
 }
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -1123,6 +1252,10 @@ fun LiveHtmlPreviewSheet(
                             AndroidView(
                                 factory = { ctx ->
                                     WebView(ctx).apply {
+                                        layoutParams = ViewGroup.LayoutParams(
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                            ViewGroup.LayoutParams.MATCH_PARENT
+                                        )
                                         setLayerType(
                                             if (useSoftwareLayer) View.LAYER_TYPE_SOFTWARE else View.LAYER_TYPE_HARDWARE,
                                             null
@@ -1133,6 +1266,7 @@ fun LiveHtmlPreviewSheet(
                                         }
                                         settings.javaScriptEnabled = true
                                         settings.domStorageEnabled = true
+                                        settings.databaseEnabled = false
                                         settings.allowFileAccess = false
                                         settings.allowContentAccess = false
                                         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
@@ -1176,11 +1310,7 @@ fun LiveHtmlPreviewSheet(
                                                 detail: RenderProcessGoneDetail?
                                             ): Boolean {
                                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                                    runCatching {
-                                                        view?.stopLoading()
-                                                        (view?.parent as? ViewGroup)?.removeView(view)
-                                                        view?.destroy()
-                                                    }
+                                                    OxyWebViewRuntime.safeDestroyWebView(view)
                                                     OxyWebViewRuntime.preferSoftwareLayer = true
                                                     OxyWebViewRuntime.rendererCrashCount += 1
                                                     useSoftwareLayer = true
@@ -1207,13 +1337,7 @@ fun LiveHtmlPreviewSheet(
                                     }
                                 },
                                 onRelease = { webView ->
-                                    runCatching {
-                                        webView.stopLoading()
-                                        webView.webChromeClient = null
-                                        webView.webViewClient = WebViewClient()
-                                        webView.clearHistory()
-                                        webView.destroy()
-                                    }
+                                    OxyWebViewRuntime.safeDestroyWebView(webView)
                                 },
                                 modifier = Modifier.fillMaxSize()
                             )

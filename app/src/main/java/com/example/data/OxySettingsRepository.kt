@@ -9,8 +9,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.example.data.model.LocalServerType
-import com.example.data.model.OxyEngineMode
+import com.example.data.model.LocalAccountProfile
 import com.example.data.model.OxySettings
 import com.example.data.model.OxyThemeMode
 import kotlinx.coroutines.flow.Flow
@@ -24,12 +23,7 @@ private val Context.oxySettingsDataStore: DataStore<Preferences> by preferencesD
 
 class OxySettingsRepository(private val context: Context) {
     private object Keys {
-        val ENGINE_MODE = stringPreferencesKey("engine_mode")
-        val LOCAL_SERVER_URL = stringPreferencesKey("local_server_url")
-        val LOCAL_SERVER_TYPE = stringPreferencesKey("local_server_type")
-        val LOCAL_MODEL_NAME = stringPreferencesKey("local_model_name")
         val ON_DEVICE_MODEL_PATH = stringPreferencesKey("on_device_model_path")
-        val AUTO_FALLBACK_TO_CLOUD = booleanPreferencesKey("auto_fallback_to_cloud")
         val TTS_SPEECH_RATE = floatPreferencesKey("tts_speech_rate")
         val AUTO_READ_VOICE_MODE = booleanPreferencesKey("auto_read_voice_mode")
         val ACTIVE_PERSONA_ID = stringPreferencesKey("active_persona_id")
@@ -37,6 +31,11 @@ class OxySettingsRepository(private val context: Context) {
         val CONTEXT_LENGTH = intPreferencesKey("context_length")
         val TEMPERATURE = floatPreferencesKey("temperature")
         val MAX_TOKENS = intPreferencesKey("max_tokens")
+        val DEEP_THINK_ENABLED = booleanPreferencesKey("deep_think_enabled")
+        val HAS_COMPLETED_INITIAL_MODEL_PICKER = booleanPreferencesKey("has_completed_initial_model_picker")
+        val LOCAL_ACCOUNT_ID = stringPreferencesKey("local_account_id")
+        val LOCAL_ACCOUNT_NAME = stringPreferencesKey("local_account_name")
+        val LOCAL_ACCOUNT_SIGNED_IN = booleanPreferencesKey("local_account_signed_in")
     }
 
     val settingsFlow: Flow<OxySettings> = context.oxySettingsDataStore.data
@@ -49,12 +48,7 @@ class OxySettingsRepository(private val context: Context) {
         }
         .map { prefs ->
             OxySettings(
-                engineMode = OxyEngineMode.safeValueOf(prefs[Keys.ENGINE_MODE]),
-                localServerUrl = prefs[Keys.LOCAL_SERVER_URL] ?: "http://127.0.0.1:11434/api/chat",
-                localServerType = LocalServerType.safeValueOf(prefs[Keys.LOCAL_SERVER_TYPE]),
-                localModelName = prefs[Keys.LOCAL_MODEL_NAME] ?: "oxy-4.1",
                 onDeviceModelPath = prefs[Keys.ON_DEVICE_MODEL_PATH] ?: "",
-                autoFallbackToCloud = prefs[Keys.AUTO_FALLBACK_TO_CLOUD] ?: true,
                 ttsSpeechRate = prefs[Keys.TTS_SPEECH_RATE] ?: 1.0f,
                 autoReadAloudVoiceMode = prefs[Keys.AUTO_READ_VOICE_MODE] ?: true,
                 activePersonaId = prefs[Keys.ACTIVE_PERSONA_ID] ?: "builtin_oxy_core",
@@ -63,35 +57,59 @@ class OxySettingsRepository(private val context: Context) {
                     .coerceIn(OxySettings.MIN_CONTEXT_LENGTH, OxySettings.MAX_CONTEXT_LENGTH),
                 temperature = (prefs[Keys.TEMPERATURE] ?: 0.7f).coerceIn(0.0f, 1.5f),
                 maxTokens = (prefs[Keys.MAX_TOKENS] ?: OxySettings.DEFAULT_MAX_OUTPUT_TOKENS)
-                    .coerceIn(OxySettings.MIN_OUTPUT_TOKENS, OxySettings.MAX_OUTPUT_TOKENS)
+                    .coerceIn(OxySettings.MIN_OUTPUT_TOKENS, OxySettings.MAX_OUTPUT_TOKENS),
+                deepThinkEnabled = prefs[Keys.DEEP_THINK_ENABLED] ?: false,
+                hasCompletedInitialModelPicker = prefs[Keys.HAS_COMPLETED_INITIAL_MODEL_PICKER] ?: false
             )
         }
 
-    suspend fun updateEngineMode(mode: OxyEngineMode) {
-        context.oxySettingsDataStore.edit { it[Keys.ENGINE_MODE] = mode.name }
+    val localAccountFlow: Flow<LocalAccountProfile> = context.oxySettingsDataStore.data
+        .catch { exception ->
+            if (exception is IOException) {
+                emit(androidx.datastore.preferences.core.emptyPreferences())
+            } else {
+                throw exception
+            }
+        }
+        .map { prefs ->
+            val savedName = prefs[Keys.LOCAL_ACCOUNT_NAME].orEmpty()
+            val savedId = prefs[Keys.LOCAL_ACCOUNT_ID].orEmpty()
+            val signedIn = prefs[Keys.LOCAL_ACCOUNT_SIGNED_IN] ?: false
+            LocalAccountProfile(
+                accountId = savedId,
+                displayName = savedName,
+                isSignedIn = signedIn && savedId.isNotBlank()
+            )
+        }
+
+    suspend fun signInLocalAccount(displayName: String): LocalAccountProfile {
+        val cleanName = displayName.trim().ifBlank { "Offline Builder" }.take(40)
+        val slug = cleanName.lowercase()
+            .replace(Regex("[^a-z0-9]+"), "_")
+            .trim('_')
+            .ifBlank { "builder" }
+        val accountId = "local_$slug"
+        context.oxySettingsDataStore.edit { prefs ->
+            prefs[Keys.LOCAL_ACCOUNT_ID] = accountId
+            prefs[Keys.LOCAL_ACCOUNT_NAME] = cleanName
+            prefs[Keys.LOCAL_ACCOUNT_SIGNED_IN] = true
+        }
+        return LocalAccountProfile(
+            accountId = accountId,
+            displayName = cleanName,
+            isSignedIn = true
+        )
     }
 
-    suspend fun updateLocalServerConfig(
-        url: String,
-        serverType: LocalServerType,
-        modelName: String
-    ) {
+    suspend fun signOutLocalAccount() {
         context.oxySettingsDataStore.edit { prefs ->
-            prefs[Keys.LOCAL_SERVER_URL] = url.trim()
-            prefs[Keys.LOCAL_SERVER_TYPE] = serverType.name
-            prefs[Keys.LOCAL_MODEL_NAME] = modelName.trim().ifBlank { "oxy-4.1" }
+            prefs[Keys.LOCAL_ACCOUNT_SIGNED_IN] = false
         }
     }
 
     suspend fun updateOnDeviceModelPath(path: String) {
         context.oxySettingsDataStore.edit { prefs ->
             prefs[Keys.ON_DEVICE_MODEL_PATH] = path.trim()
-        }
-    }
-
-    suspend fun updateAutoFallbackToCloud(enabled: Boolean) {
-        context.oxySettingsDataStore.edit {
-            it[Keys.AUTO_FALLBACK_TO_CLOUD] = enabled
         }
     }
 
@@ -140,6 +158,18 @@ class OxySettingsRepository(private val context: Context) {
                 OxySettings.MIN_OUTPUT_TOKENS,
                 OxySettings.MAX_OUTPUT_TOKENS
             )
+        }
+    }
+
+    suspend fun updateDeepThinkEnabled(enabled: Boolean) {
+        context.oxySettingsDataStore.edit {
+            it[Keys.DEEP_THINK_ENABLED] = enabled
+        }
+    }
+
+    suspend fun updateHasCompletedInitialModelPicker(completed: Boolean) {
+        context.oxySettingsDataStore.edit {
+            it[Keys.HAS_COMPLETED_INITIAL_MODEL_PICKER] = completed
         }
     }
 }

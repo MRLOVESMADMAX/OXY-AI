@@ -15,40 +15,41 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.core.OxyCrashGuard
-import com.example.core.configureAppCheck
 import com.example.data.OxySettingsRepository
-import com.example.data.model.OxyThemeMode
+import com.example.data.model.LocalAccountProfile
+import com.example.data.model.OxySettings
 import com.example.ui.OxyRootApp
 import com.example.ui.auth.AuthScreen
 import com.example.ui.theme.OxyTheme
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // STEP 1: Install crash guard & configure Firebase App Check BEFORE UI, ViewModels, or Firebase calls
+        // STEP 1: Install crash guard before UI or ViewModels initialize
         OxyCrashGuard.install(this)
-        configureAppCheck(this, intent)
 
         val settingsRepo = OxySettingsRepository(applicationContext)
 
-        // STEP 2: Enable Edge-to-Edge system bars (updated dynamically below per theme)
+        // STEP 2: Enable Edge-to-Edge system bars (updated dynamically per theme)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
         )
 
-        // STEP 3: Render Auth-Gated Compose UI with reactive 3-mode Theme
+        // STEP 3: Render Auth-Gated Offline-First Compose UI
         setContent {
             val settings by settingsRepo.settingsFlow.collectAsStateWithLifecycle(
-                initialValue = com.example.data.model.OxySettings()
+                initialValue = OxySettings()
             )
             val isLightTheme = settings.themeMode.isLight
 
@@ -80,61 +81,64 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun OxyAuthGate(settingsRepository: OxySettingsRepository) {
-    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
-    var guestMode by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val localAccount by settingsRepository.localAccountFlow.collectAsStateWithLifecycle(
+        initialValue = LocalAccountProfile()
+    )
+    var currentUser by remember {
+        mutableStateOf(
+            runCatching { Firebase.auth.currentUser }.getOrNull()
+        )
+    }
 
     DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth ->
-            currentUser = auth.currentUser
-            if (auth.currentUser != null) {
-                guestMode = false
-            }
+        val auth = runCatching { Firebase.auth }.getOrNull()
+        val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+            currentUser = firebaseAuth.currentUser
         }
-        Firebase.auth.addAuthStateListener(listener)
+        auth?.addAuthStateListener(listener)
         onDispose {
-            Firebase.auth.removeAuthStateListener(listener)
+            auth?.removeAuthStateListener(listener)
         }
     }
 
-    val user = currentUser
+    val googleUser = currentUser
     when {
-        user != null -> {
-            key(user.uid) {
+        googleUser != null -> {
+            key("google_${googleUser.uid}") {
                 OxyRootApp(
-                    currentUserId = user.uid,
-                    isGuestMode = false,
-                    userEmail = user.email,
-                    userDisplayName = user.displayName,
+                    currentUserId = googleUser.uid,
+                    isLocalAccount = false,
+                    userEmail = googleUser.email,
+                    userDisplayName = googleUser.displayName,
                     settingsRepository = settingsRepository,
-                    onGoogleSignInFromGuest = {
-                        guestMode = false
-                        currentUser = Firebase.auth.currentUser
+                    onGoogleSignInFromLocal = {
+                        currentUser = runCatching { Firebase.auth.currentUser }.getOrNull()
                     },
-                    onExitGuestMode = { guestMode = false },
                     onSignedOut = {
-                        guestMode = false
+                        scope.launch {
+                            settingsRepository.signOutLocalAccount()
+                        }
                         currentUser = null
                     }
                 )
             }
         }
 
-        guestMode -> {
-            key("guest_local") {
+        localAccount.isSignedIn -> {
+            key(localAccount.accountId) {
                 OxyRootApp(
-                    currentUserId = "guest_local",
-                    isGuestMode = true,
+                    currentUserId = localAccount.accountId,
+                    isLocalAccount = true,
                     userEmail = null,
-                    userDisplayName = "Guest",
+                    userDisplayName = localAccount.displayName,
                     settingsRepository = settingsRepository,
-                    onGoogleSignInFromGuest = {
-                        guestMode = false
-                        currentUser = Firebase.auth.currentUser
+                    onGoogleSignInFromLocal = {
+                        scope.launch { settingsRepository.signOutLocalAccount() }
+                        currentUser = runCatching { Firebase.auth.currentUser }.getOrNull()
                     },
-                    onExitGuestMode = { guestMode = false },
                     onSignedOut = {
-                        guestMode = false
-                        currentUser = null
+                        scope.launch { settingsRepository.signOutLocalAccount() }
                     }
                 )
             }
@@ -142,12 +146,14 @@ private fun OxyAuthGate(settingsRepository: OxySettingsRepository) {
 
         else -> {
             AuthScreen(
-                onAuthSuccess = {
-                    guestMode = false
-                    currentUser = Firebase.auth.currentUser
+                savedLocalName = localAccount.displayName,
+                onLocalAccountSignIn = { name ->
+                    scope.launch {
+                        settingsRepository.signInLocalAccount(name)
+                    }
                 },
-                onContinueAsGuest = {
-                    guestMode = true
+                onGoogleSignInSuccess = {
+                    currentUser = runCatching { Firebase.auth.currentUser }.getOrNull()
                 }
             )
         }

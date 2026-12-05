@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Bitmap
@@ -10,10 +11,18 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,6 +45,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -44,6 +54,8 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -57,6 +69,8 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.TravelExplore
@@ -87,9 +101,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -101,24 +123,34 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import com.example.agent.CodePatchBlock
 import com.example.agent.OxyMediaLoader
 import com.example.agent.OxyOnDeviceRunner
+import com.example.agent.ResearchBrowserState
+import com.example.core.OxyLocationService
 import com.example.data.model.AgentPersona
 import com.example.data.model.AttachedDocument
 import com.example.data.model.ChatMessage
-import com.example.data.model.OxyEngineMode
 import com.example.data.model.OxySettings
 import com.example.data.model.OxyToolMode
 import com.example.data.model.PromptTemplate
 import com.example.ui.components.AgentTraceAccordion
+import com.example.ui.components.ArtifactsCanvasSheet
 import com.example.ui.components.CitedSourcesRow
+import com.example.ui.components.LiveAiBrowsingCard
 import com.example.ui.components.LiveHtmlPreviewSheet
+import com.example.ui.components.LocationRequestSheet
+import com.example.ui.components.ResearchBrowserSheet
 import com.example.ui.components.RichMarkdownContent
 import com.example.ui.components.VoiceChatOverlay
+import com.example.ui.components.rememberGeminiGlowBrush
 import com.example.ui.theme.OxyPalette
 import com.example.ui.theme.OxyTheme
+import com.example.viewmodel.AppliedPatchSnapshot
+import com.example.viewmodel.CanvasArtifactState
 import com.example.viewmodel.ComposerState
 import com.example.viewmodel.DataLoadState
+import com.example.viewmodel.PendingLocationRequest
 import com.example.viewmodel.StreamingDraft
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -139,10 +171,10 @@ private fun rememberStarterPills(palette: OxyPalette): List<StarterChipData> = r
     listOf(
         StarterChipData(
             icon = Icons.Rounded.TravelExplore,
-            label = "Deep research",
-            prompt = "Deep research the best open-source 16K context LLMs for Android & Termux with a comparison table and sources",
+            label = "Deep Research",
+            prompt = "Research the latest breakthroughs in on-device AI and small language models on Android, and summarize key findings with sources.",
             toolMode = OxyToolMode.DEEP_RESEARCH,
-            tint = palette.blue
+            tint = palette.geminiCyan
         ),
         StarterChipData(
             icon = Icons.Rounded.Hub,
@@ -156,14 +188,14 @@ private fun rememberStarterPills(palette: OxyPalette): List<StarterChipData> = r
             label = "Build HTML app",
             prompt = "Build a sleek interactive scientific calculator in a single HTML file with modern CSS and JavaScript so I can run Live Preview.",
             toolMode = OxyToolMode.AUTO,
-            tint = palette.textPrimary
+            tint = palette.geminiBlue
         ),
         StarterChipData(
             icon = Icons.Rounded.AutoAwesome,
             label = "Hinglish ideas",
-            prompt = "Give me 5 viral Hinglish content & startup ideas for MR_GAMING1141's OXY 4.1 open-source AI launch",
+            prompt = "Give me 5 viral Hinglish content & startup ideas for MR_GAMING1141's OXY 4.1 open-source offline AI launch",
             toolMode = OxyToolMode.AUTO,
-            tint = palette.amber
+            tint = palette.geminiViolet
         )
     )
 }
@@ -178,6 +210,7 @@ fun AgentChatScreen(
     settings: OxySettings,
     templates: List<PromptTemplate>,
     speakingMessageId: String?,
+    hasReadyOfflineModel: Boolean = settings.onDeviceModelPath.isNotBlank(),
     onTextChange: (String) -> Unit,
     onVoiceResult: (String) -> Unit,
     onSelectToolMode: (OxyToolMode) -> Unit,
@@ -206,7 +239,42 @@ fun AgentChatScreen(
     onVoiceModePrompt: (String) -> Unit = {},
     onConsumeVoiceReply: () -> Unit = {},
     onSpeakReplyFresh: (String, String, () -> Unit) -> Unit = { _, _, _ -> },
-    onStopSpeak: () -> Unit = {}
+    onStopSpeak: () -> Unit = {},
+    onOpenModelSwitcher: () -> Unit = {},
+    appliedPatches: Map<String, AppliedPatchSnapshot> = emptyMap(),
+    activeCanvas: CanvasArtifactState? = null,
+    onToggleDeepThink: () -> Unit = {},
+    onSwitchBranch: (ChatMessage, Int) -> Unit = { _, _ -> },
+    onApplyPatch: (String, CodePatchBlock) -> Unit = { _, _ -> },
+    onUndoPatch: (String, String) -> Unit = { _, _ -> },
+    onOpenCanvas: (messageId: String, language: String, code: String) -> Unit = { _, _, _ -> },
+    onUpdateCanvasCode: (String) -> Unit = {},
+    onSaveCanvasEdits: () -> Unit = {},
+    onCloseCanvas: () -> Unit = {},
+    isOnline: Boolean = true,
+    researchBrowserState: ResearchBrowserState = ResearchBrowserState(),
+    onOpenResearchBrowser: (url: String?, title: String?, enableWatchLive: Boolean?) -> Unit = { _, _, _ -> },
+    onCloseResearchBrowser: () -> Unit = {},
+    onToggleBrowserWatchLive: () -> Unit = {},
+    onNavigateResearchBrowser: (String) -> Unit = {},
+    onBrowserPageUpdate: (
+        url: String?,
+        title: String?,
+        isLoading: Boolean?,
+        progress: Int?,
+        canGoBack: Boolean?,
+        canGoForward: Boolean?,
+        errorMessage: String?,
+        clearError: Boolean
+    ) -> Unit = { _, _, _, _, _, _, _, _ -> },
+    onSummarizeBrowserPage: (url: String, title: String, domText: String) -> Unit = { _, _, _ -> },
+    onAskAboutBrowserPage: (url: String, title: String, domText: String) -> Unit = { _, _, _ -> },
+    onFetchBrowserReaderText: (suspend (String) -> Pair<String, String>?)? = null,
+    pendingLocationRequest: PendingLocationRequest? = null,
+    onResolveLocationWithGps: () -> Unit = {},
+    onLocationPermissionDenied: () -> Unit = {},
+    onSubmitManualLocationArea: (String) -> Unit = {},
+    onDismissLocationRequest: () -> Unit = {}
 ) {
     val palette = OxyTheme.palette
     val context = LocalContext.current
@@ -263,6 +331,18 @@ fun AgentChatScreen(
         }
     }
 
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val granted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        if (granted) {
+            onResolveLocationWithGps()
+        } else {
+            onLocationPermissionDenied()
+        }
+    }
+
     val messages = (messagesState as? DataLoadState.Success)?.data.orEmpty()
 
     LaunchedEffect(messages.size, streamingDraft?.partialText?.length) {
@@ -278,18 +358,18 @@ fun AgentChatScreen(
             .background(palette.bg),
         contentAlignment = Alignment.TopCenter
     ) {
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 760.dp)
                 .imePadding()
         ) {
-            Box(modifier = Modifier.weight(1f)) {
+            Box(modifier = Modifier.fillMaxSize()) {
                 when {
                     messagesState is DataLoadState.Loading -> {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator(
-                                color = palette.textSecondary,
+                                color = palette.geminiCyan,
                                 strokeWidth = 2.dp,
                                 modifier = Modifier.size(28.dp)
                             )
@@ -300,7 +380,8 @@ fun AgentChatScreen(
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(24.dp),
+                                .padding(horizontal = 24.dp, vertical = 24.dp)
+                                .padding(bottom = 120.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Surface(
@@ -322,7 +403,9 @@ fun AgentChatScreen(
                         ChatGptZeroState(
                             activePersona = activePersona,
                             settings = settings,
+                            hasReadyOfflineModel = hasReadyOfflineModel,
                             palette = palette,
+                            onOpenModels = onOpenModelSwitcher,
                             onChipClick = { chip -> onQuickPrompt(chip.prompt, chip.toolMode) }
                         )
                     }
@@ -330,7 +413,12 @@ fun AgentChatScreen(
                     else -> {
                         LazyColumn(
                             state = listState,
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
+                            contentPadding = PaddingValues(
+                                start = 16.dp,
+                                end = 16.dp,
+                                top = 16.dp,
+                                bottom = 152.dp
+                            ),
                             verticalArrangement = Arrangement.spacedBy(22.dp),
                             modifier = Modifier
                                 .fillMaxSize()
@@ -350,13 +438,15 @@ fun AgentChatScreen(
                                     )
                                 } else {
                                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        val activeBranchContent = msg.activeBranch()?.content ?: msg.content
                                         ChatGptAssistantRow(
                                             message = msg,
                                             isLastAssistant = idx == messages.lastIndex,
                                             isSpeaking = speakingMessageId == msg.id,
+                                            appliedPatches = appliedPatches,
                                             palette = palette,
                                             onCopyMessage = {
-                                                clipboard.setText(AnnotatedString(msg.content))
+                                                clipboard.setText(AnnotatedString(activeBranchContent))
                                                 onShowToast("Copied")
                                             },
                                             onCopyCode = { code ->
@@ -371,9 +461,9 @@ fun AgentChatScreen(
                                                 context.startActivity(Intent.createChooser(shareIntent, "Share code"))
                                             },
                                             onPreviewHtml = { html -> previewHtmlCode = html },
-                                            onToggleSpeak = { onToggleSpeak(msg.id, msg.content) },
+                                            onToggleSpeak = { onToggleSpeak(msg.id, activeBranchContent) },
                                             onRemember = {
-                                                val snippet = msg.content
+                                                val snippet = activeBranchContent
                                                     .replace(Regex("```[\\s\\S]*?```"), "")
                                                     .replace(Regex("\\s+"), " ")
                                                     .trim()
@@ -381,7 +471,14 @@ fun AgentChatScreen(
                                                 if (snippet.isNotBlank()) onSaveMemory(snippet)
                                             },
                                             onRegenerate = { onRegenerateMessage(msg) },
-                                            onContinue = { onContinueMessage(msg) }
+                                            onContinue = { onContinueMessage(msg) },
+                                            onSwitchBranch = { newIndex -> onSwitchBranch(msg, newIndex) },
+                                            onApplyPatch = { patch -> onApplyPatch(msg.id, patch) },
+                                            onUndoPatch = { patchId -> onUndoPatch(msg.id, patchId) },
+                                            onOpenCanvas = { lang, code -> onOpenCanvas(msg.id, lang, code) },
+                                            onOpenSourceUrl = { url, title ->
+                                                onOpenResearchBrowser(url, title, false)
+                                            }
                                         )
 
                                         if (idx == messages.lastIndex &&
@@ -399,7 +496,7 @@ fun AgentChatScreen(
                                                     Surface(
                                                         shape = RoundedCornerShape(18.dp),
                                                         color = palette.surface,
-                                                        border = BorderStroke(1.dp, palette.border),
+                                                        border = BorderStroke(1.dp, palette.borderSubtle),
                                                         modifier = Modifier
                                                             .clickable {
                                                                 onQuickPrompt(suggestion, OxyToolMode.AUTO)
@@ -424,6 +521,7 @@ fun AgentChatScreen(
                                 item(key = "streaming_draft_row") {
                                     ChatGptStreamingRow(
                                         draft = streamingDraft,
+                                        watchLiveEnabled = researchBrowserState.watchLiveEnabled,
                                         palette = palette,
                                         onCopyCode = { code ->
                                             clipboard.setText(AnnotatedString(code))
@@ -436,7 +534,14 @@ fun AgentChatScreen(
                                             }
                                             context.startActivity(Intent.createChooser(shareIntent, "Share code"))
                                         },
-                                        onPreviewHtml = { html -> previewHtmlCode = html }
+                                        onPreviewHtml = { html -> previewHtmlCode = html },
+                                        onWatchLiveClick = {
+                                            val latestPage = streamingDraft.browsedPages.lastOrNull()
+                                            onOpenResearchBrowser(latestPage?.url, latestPage?.title, true)
+                                        },
+                                        onOpenSourceUrl = { url, title ->
+                                            onOpenResearchBrowser(url, title, false)
+                                        }
                                     )
                                 }
                             }
@@ -445,83 +550,176 @@ fun AgentChatScreen(
                 }
             }
 
-            AnimatedVisibility(visible = composerState.errorMessage != null) {
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = palette.redContainer,
-                    border = BorderStroke(1.dp, palette.red.copy(alpha = 0.45f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 6.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to Color.Transparent,
+                            0.34f to palette.bg.copy(alpha = if (palette.isLight) 0.42f else 0.48f),
+                            1.0f to palette.bg.copy(alpha = if (palette.isLight) 0.86f else 0.90f)
+                        )
+                    )
+            ) {
+                AnimatedVisibility(visible = composerState.errorMessage != null) {
+                    val errText = composerState.errorMessage.orEmpty()
+                    val showOfflineModelsShortcut = composerState.missingModelRequired ||
+                        errText.contains("Offline", ignoreCase = true) ||
+                        errText.contains("Model", ignoreCase = true) ||
+                        errText.contains("Download", ignoreCase = true) ||
+                        errText.contains(".task", ignoreCase = true) ||
+                        errText.contains(".litertlm", ignoreCase = true)
+
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = palette.redContainer.copy(alpha = 0.92f),
+                        border = BorderStroke(1.dp, palette.red.copy(alpha = 0.5f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 6.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ErrorOutline,
-                            contentDescription = null,
-                            tint = palette.red,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = composerState.errorMessage.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.textPrimary,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (composerState.lastFailedPrompt != null) {
-                            TextButton(
-                                onClick = onRetryFailed,
-                                colors = ButtonDefaults.textButtonColors(contentColor = palette.textPrimary)
-                            ) {
-                                Text("Retry")
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = palette.red,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = errText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.textPrimary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(onClick = onDismissError, modifier = Modifier.size(32.dp)) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Dismiss error",
+                                        tint = palette.textSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                             }
-                        }
-                        IconButton(onClick = onDismissError, modifier = Modifier.size(32.dp)) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Dismiss error",
-                                tint = palette.textSecondary,
-                                modifier = Modifier.size(16.dp)
-                            )
+                            if (showOfflineModelsShortcut || composerState.lastFailedPrompt != null) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    if (showOfflineModelsShortcut) {
+                                        Button(
+                                            onClick = onOpenModelSwitcher,
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = palette.accentCta,
+                                                contentColor = palette.onAccentCta
+                                            ),
+                                            shape = RoundedCornerShape(18.dp),
+                                            modifier = Modifier.testTag("error_open_models_button")
+                                        ) {
+                                            Text("Choose Offline Model", style = MaterialTheme.typography.labelMedium)
+                                        }
+                                    }
+                                    if (composerState.lastFailedPrompt != null) {
+                                        TextButton(
+                                            onClick = onRetryFailed,
+                                            colors = ButtonDefaults.textButtonColors(contentColor = palette.textPrimary)
+                                        ) {
+                                            Text("Retry")
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
 
-            ChatGptFloatingComposer(
-                composerState = composerState,
-                isStreaming = streamingDraft?.active == true,
-                palette = palette,
-                onTextChange = onTextChange,
-                onOpenAttachSheet = { showAttachToolsSheet = true },
-                onToggleWebSearch = {
-                    val next = if (composerState.selectedToolMode == OxyToolMode.SEARCH) {
-                        OxyToolMode.AUTO
-                    } else {
-                        OxyToolMode.SEARCH
-                    }
-                    onSelectToolMode(next)
-                },
-                onResetToolMode = { onSelectToolMode(OxyToolMode.AUTO) },
-                onVoiceClick = {
-                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
-                        putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to OXY 4.1 (English / Hinglish)")
-                    }
-                    runCatching { voiceLauncher.launch(intent) }
-                        .onFailure { onShowToast("Voice input service not available on this device") }
-                },
-                onOpenVoiceMode = { showVoiceOverlay = true },
-                onClearImage = onClearImage,
-                onClearDocument = onClearDocument,
-                onSend = onSend,
-                onStop = onStopStreaming
-            )
+                ChatGptFloatingComposer(
+                    composerState = composerState,
+                    isStreaming = streamingDraft?.active == true,
+                    isAiBrowsing = researchBrowserState.isAiBrowsing,
+                    palette = palette,
+                    onTextChange = onTextChange,
+                    onOpenAttachSheet = { showAttachToolsSheet = true },
+                    onToggleWebSearch = {
+                        val next = if (composerState.selectedToolMode == OxyToolMode.SEARCH) {
+                            OxyToolMode.AUTO
+                        } else {
+                            OxyToolMode.SEARCH
+                        }
+                        onSelectToolMode(next)
+                    },
+                    onToggleDeepResearch = {
+                        val next = if (composerState.selectedToolMode == OxyToolMode.DEEP_RESEARCH) {
+                            OxyToolMode.AUTO
+                        } else {
+                            OxyToolMode.DEEP_RESEARCH
+                        }
+                        onSelectToolMode(next)
+                    },
+                    onOpenBrowser = {
+                        onOpenResearchBrowser(null, null, null)
+                    },
+                    onToggleDeepThink = onToggleDeepThink,
+                    onResetToolMode = { onSelectToolMode(OxyToolMode.AUTO) },
+                    onVoiceClick = {
+                        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to OXY 4.1 (English / Hinglish)")
+                        }
+                        runCatching { voiceLauncher.launch(intent) }
+                            .onFailure { onShowToast("Voice input service not available on this device") }
+                    },
+                    onOpenVoiceMode = { showVoiceOverlay = true },
+                    onClearImage = onClearImage,
+                    onClearDocument = onClearDocument,
+                    onSend = onSend,
+                    onStop = onStopStreaming
+                )
+            }
         }
+    }
+
+    if (pendingLocationRequest != null) {
+        LocationRequestSheet(
+            pendingQuery = pendingLocationRequest.prompt,
+            isLocating = pendingLocationRequest.isLocating,
+            statusMessage = pendingLocationRequest.statusMessage,
+            onUseCurrentLocation = {
+                if (OxyLocationService.hasLocationPermission(context)) {
+                    onResolveLocationWithGps()
+                } else {
+                    locationPermissionLauncher.launch(
+                        arrayOf(
+                            Manifest.permission.ACCESS_COARSE_LOCATION,
+                            Manifest.permission.ACCESS_FINE_LOCATION
+                        )
+                    )
+                }
+            },
+            onSubmitManualArea = onSubmitManualLocationArea,
+            onDismiss = onDismissLocationRequest
+        )
+    }
+
+    if (researchBrowserState.isOpen) {
+        ResearchBrowserSheet(
+            state = researchBrowserState,
+            isOnline = isOnline,
+            onDismiss = onCloseResearchBrowser,
+            onToggleWatchLive = onToggleBrowserWatchLive,
+            onNavigate = onNavigateResearchBrowser,
+            onPageUpdate = onBrowserPageUpdate,
+            onSummarizePage = onSummarizeBrowserPage,
+            onAskAboutPage = onAskAboutBrowserPage,
+            onFetchReaderText = onFetchBrowserReaderText
+        )
     }
 
     if (previewHtmlCode != null) {
@@ -529,6 +727,16 @@ fun AgentChatScreen(
             htmlContent = previewHtmlCode!!,
             onDismiss = { previewHtmlCode = null },
             onCopiedHtml = { onShowToast("HTML copied") }
+        )
+    }
+
+    if (activeCanvas != null) {
+        ArtifactsCanvasSheet(
+            canvas = activeCanvas,
+            onUpdateCode = onUpdateCanvasCode,
+            onSaveToChat = onSaveCanvasEdits,
+            onCopiedCode = { onShowToast("Canvas code copied") },
+            onDismiss = onCloseCanvas
         )
     }
 
@@ -825,54 +1033,83 @@ fun AgentChatScreen(
 private fun ChatGptZeroState(
     activePersona: AgentPersona,
     settings: OxySettings,
+    hasReadyOfflineModel: Boolean,
     palette: OxyPalette,
+    onOpenModels: () -> Unit,
     onChipClick: (StarterChipData) -> Unit
 ) {
     val starterPills = rememberStarterPills(palette)
+    val glowBrush = rememberGeminiGlowBrush(palette)
     val ctxK = "${settings.contextLength / 1024}K"
-    val activeSubtitle = when (settings.engineMode) {
-        OxyEngineMode.ON_DEVICE -> {
-            val fileLabel = settings.onDeviceModelPath
-                .substringAfterLast('/')
-                .ifBlank { "No .task downloaded yet" }
-            "$fileLabel • On-Device Offline"
-        }
-        OxyEngineMode.LOCAL_SERVER -> "${settings.localModelName.ifBlank { "oxy-4.1" }} • $ctxK Context • Local"
-        OxyEngineMode.CLOUD_PRO -> "OXY 4.1 Cloud Backup • $ctxK Context"
-        OxyEngineMode.CLOUD_FAST -> "OXY 4.1 Mini Backup • $ctxK Context"
+    val activeSubtitle = if (hasReadyOfflineModel) {
+        "${settings.activeModelDisplayName} • $ctxK KV • On-Device"
+    } else {
+        "No offline model active — tap to download"
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 24.dp),
+            .padding(horizontal = 24.dp)
+            .padding(bottom = 128.dp),
         contentAlignment = Alignment.Center
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+            verticalArrangement = Arrangement.spacedBy(24.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                // Authentic Gemini-inspired clean sparkle emblem (no blurry neon rings)
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = "OXY 4.1",
+                    tint = palette.geminiBlue,
+                    modifier = Modifier.size(30.dp)
+                )
                 Text(
                     text = "What can I help with?",
-                    style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.SemiBold),
+                    style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Medium),
                     color = palette.textPrimary,
                     textAlign = TextAlign.Center
                 )
-                Text(
-                    text = if (activePersona.id == "builtin_oxy_core") {
-                        activeSubtitle
-                    } else {
-                        "${activePersona.name} • $activeSubtitle"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.textTertiary,
-                    textAlign = TextAlign.Center
-                )
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = palette.surface,
+                    border = BorderStroke(
+                        1.dp,
+                        if (hasReadyOfflineModel) palette.borderSubtle else palette.amber.copy(alpha = 0.45f)
+                    ),
+                    modifier = Modifier
+                        .clickable(onClick = onOpenModels)
+                        .testTag("zero_state_model_pill")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(if (hasReadyOfflineModel) palette.green else palette.amber)
+                        )
+                        Text(
+                            text = if (activePersona.id == "builtin_oxy_core") {
+                                activeSubtitle
+                            } else {
+                                "${activePersona.name} • $activeSubtitle"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (hasReadyOfflineModel) palette.textSecondary else palette.amber,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
             }
 
             FlowRow(
@@ -882,9 +1119,9 @@ private fun ChatGptZeroState(
             ) {
                 starterPills.forEach { chip ->
                     Surface(
-                        shape = RoundedCornerShape(22.dp),
-                        color = Color.Transparent,
-                        border = BorderStroke(1.dp, palette.border),
+                        shape = RoundedCornerShape(20.dp),
+                        color = palette.surface,
+                        border = BorderStroke(1.dp, palette.borderSubtle),
                         modifier = Modifier
                             .clickable { onChipClick(chip) }
                             .testTag("starter_chip_${chip.label.lowercase().replace(" ", "_")}")
@@ -953,9 +1190,15 @@ private fun ChatGptUserBubble(
             }
         }
 
+        // Authentic ChatGPT / Gemini user bubble: calm neutral rounded pill, zero neon borders
         Surface(
-            shape = RoundedCornerShape(22.dp),
-            color = palette.composerBg,
+            shape = RoundedCornerShape(
+                topStart = 22.dp,
+                topEnd = 22.dp,
+                bottomStart = 22.dp,
+                bottomEnd = 6.dp
+            ),
+            color = palette.surfaceHigh,
             modifier = Modifier.widthIn(max = 310.dp)
         ) {
             Column(
@@ -997,6 +1240,7 @@ private fun ChatGptAssistantRow(
     message: ChatMessage,
     isLastAssistant: Boolean,
     isSpeaking: Boolean,
+    appliedPatches: Map<String, AppliedPatchSnapshot>,
     palette: OxyPalette,
     onCopyMessage: () -> Unit,
     onCopyCode: (String) -> Unit,
@@ -1005,13 +1249,28 @@ private fun ChatGptAssistantRow(
     onToggleSpeak: () -> Unit,
     onRemember: () -> Unit,
     onRegenerate: () -> Unit,
-    onContinue: () -> Unit
+    onContinue: () -> Unit,
+    onSwitchBranch: (Int) -> Unit,
+    onApplyPatch: (CodePatchBlock) -> Unit,
+    onUndoPatch: (String) -> Unit,
+    onOpenCanvas: (language: String, code: String) -> Unit,
+    onOpenSourceUrl: (url: String, title: String) -> Unit
 ) {
-    val parsedTrace = remember(message.traceSteps) { message.parsedTraceSteps() }
-    val parsedSources = remember(message.sources) { message.parsedSources() }
-    val looksIncomplete = remember(message.content) {
-        OxyOnDeviceRunner.looksTruncatedMidReply(message.content) ||
-            message.content.contains("tap Continue to finish", ignoreCase = true)
+    val branches = remember(message.branches, message.content, message.engineUsed, message.traceSteps, message.sources) {
+        message.parsedBranches()
+    }
+    val safeBranchIdx = remember(branches.size, message.activeBranchIndex) {
+        if (branches.isEmpty()) 0 else message.activeBranchIndex.coerceIn(0, branches.lastIndex)
+    }
+    val activeBranch = branches.getOrNull(safeBranchIdx)
+    val displayContent = activeBranch?.content ?: message.content
+    val displayEngine = activeBranch?.engineUsed?.ifBlank { message.engineUsed } ?: message.engineUsed
+
+    val parsedTrace = remember(message.traceSteps, activeBranch) { message.parsedTraceSteps() }
+    val parsedSources = remember(message.sources, activeBranch) { message.parsedSources() }
+    val looksIncomplete = remember(displayContent) {
+        OxyOnDeviceRunner.looksTruncatedMidReply(displayContent) ||
+            displayContent.contains("tap Continue to finish", ignoreCase = true)
     }
 
     Column(
@@ -1023,14 +1282,22 @@ private fun ChatGptAssistantRow(
         }
 
         RichMarkdownContent(
-            markdown = message.content,
+            markdown = displayContent,
             onCopyCode = onCopyCode,
             onShareCode = onShareCode,
-            onPreviewHtml = onPreviewHtml
+            onPreviewHtml = onPreviewHtml,
+            messageId = message.id,
+            appliedPatches = appliedPatches,
+            onApplyPatch = onApplyPatch,
+            onUndoPatch = onUndoPatch,
+            onOpenCanvas = onOpenCanvas
         )
 
         if (parsedSources.isNotEmpty()) {
-            CitedSourcesRow(sources = parsedSources)
+            CitedSourcesRow(
+                sources = parsedSources,
+                onOpenUrl = onOpenSourceUrl
+            )
         }
 
         Row(
@@ -1079,6 +1346,54 @@ private fun ChatGptAssistantRow(
                         modifier = Modifier.size(18.dp)
                     )
                 }
+                if (branches.size > 1) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = palette.surface,
+                        border = BorderStroke(1.dp, palette.borderSubtle),
+                        modifier = Modifier.padding(horizontal = 2.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 2.dp, vertical = 1.dp)
+                        ) {
+                            IconButton(
+                                onClick = { if (safeBranchIdx > 0) onSwitchBranch(safeBranchIdx - 1) },
+                                enabled = safeBranchIdx > 0,
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .testTag("branch_prev_${message.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ChevronLeft,
+                                    contentDescription = "Previous branch",
+                                    tint = if (safeBranchIdx > 0) palette.textPrimary else palette.textTertiary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            Text(
+                                text = "${safeBranchIdx + 1}/${branches.size}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                color = palette.textPrimary,
+                                modifier = Modifier.testTag("branch_counter_${message.id}")
+                            )
+                            IconButton(
+                                onClick = { if (safeBranchIdx < branches.lastIndex) onSwitchBranch(safeBranchIdx + 1) },
+                                enabled = safeBranchIdx < branches.lastIndex,
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .testTag("branch_next_${message.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ChevronRight,
+                                    contentDescription = "Next branch",
+                                    tint = if (safeBranchIdx < branches.lastIndex) palette.textPrimary else palette.textTertiary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
                 if (isLastAssistant || looksIncomplete) {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
@@ -1110,9 +1425,9 @@ private fun ChatGptAssistantRow(
                 }
             }
 
-            if (message.engineUsed.isNotBlank()) {
+            if (displayEngine.isNotBlank()) {
                 Text(
-                    text = message.engineUsed,
+                    text = displayEngine,
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.textTertiary,
                     maxLines = 1,
@@ -1126,10 +1441,13 @@ private fun ChatGptAssistantRow(
 @Composable
 private fun ChatGptStreamingRow(
     draft: StreamingDraft,
+    watchLiveEnabled: Boolean,
     palette: OxyPalette,
     onCopyCode: (String) -> Unit,
     onShareCode: (String) -> Unit,
-    onPreviewHtml: (String) -> Unit
+    onPreviewHtml: (String) -> Unit,
+    onWatchLiveClick: () -> Unit,
+    onOpenSourceUrl: (url: String, title: String) -> Unit
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -1166,6 +1484,17 @@ private fun ChatGptStreamingRow(
             }
         }
 
+        if (draft.isBrowsingWeb || !draft.browsingStatus.isNullOrBlank() || draft.browsedPages.isNotEmpty()) {
+            LiveAiBrowsingCard(
+                statusText = draft.browsingStatus ?: "Browsing live sources...",
+                isBrowsing = draft.isBrowsingWeb,
+                browsedPages = draft.browsedPages,
+                watchLiveEnabled = watchLiveEnabled,
+                onWatchLiveClick = onWatchLiveClick,
+                onOpenPage = onOpenSourceUrl
+            )
+        }
+
         if (draft.partialText.isNotBlank()) {
             RichMarkdownContent(
                 markdown = draft.partialText,
@@ -1176,7 +1505,10 @@ private fun ChatGptStreamingRow(
         }
 
         if (draft.sources.isNotEmpty()) {
-            CitedSourcesRow(sources = draft.sources)
+            CitedSourcesRow(
+                sources = draft.sources,
+                onOpenUrl = onOpenSourceUrl
+            )
         }
     }
 }
@@ -1185,10 +1517,14 @@ private fun ChatGptStreamingRow(
 private fun ChatGptFloatingComposer(
     composerState: ComposerState,
     isStreaming: Boolean,
+    isAiBrowsing: Boolean,
     palette: OxyPalette,
     onTextChange: (String) -> Unit,
     onOpenAttachSheet: () -> Unit,
     onToggleWebSearch: () -> Unit,
+    onToggleDeepResearch: () -> Unit,
+    onOpenBrowser: () -> Unit,
+    onToggleDeepThink: () -> Unit,
     onResetToolMode: () -> Unit,
     onVoiceClick: () -> Unit,
     onOpenVoiceMode: () -> Unit,
@@ -1200,19 +1536,58 @@ private fun ChatGptFloatingComposer(
     val canSend = composerState.text.isNotBlank() ||
         composerState.attachedImageBitmap != null ||
         composerState.attachedDocument != null
+    val isLiveActivity = isStreaming || isAiBrowsing || composerState.selectedToolMode == OxyToolMode.DEEP_RESEARCH
+
+    val capsuleShape = RoundedCornerShape(28.dp)
+    val activeRimBrush = Brush.horizontalGradient(
+        colors = listOf(
+            palette.geminiBlue.copy(alpha = 0.72f),
+            palette.geminiViolet.copy(alpha = 0.62f)
+        )
+    )
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .background(palette.bg)
             .navigationBarsPadding()
             .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
-        Surface(
-            shape = RoundedCornerShape(26.dp),
-            color = palette.composerBg,
-            border = if (palette.isLight) BorderStroke(1.dp, palette.border) else null,
-            modifier = Modifier.fillMaxWidth()
+        // Refined smoked frosted glass capsule (ChatGPT + Gemini Android proportions, crisp specular hairline, zero neon slop)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(capsuleShape)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            palette.glassFillElevated,
+                            palette.glassFill
+                        )
+                    )
+                )
+                .drawWithContent {
+                    drawContent()
+                    // Subtle glass specular top edge
+                    drawLine(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(
+                                Color.Transparent,
+                                palette.glassSpecularTop,
+                                Color.Transparent
+                            )
+                        ),
+                        start = Offset(28.dp.toPx(), 0.75.dp.toPx()),
+                        end = Offset(size.width - 28.dp.toPx(), 0.75.dp.toPx()),
+                        strokeWidth = 1.dp.toPx()
+                    )
+                }
+                .then(
+                    if (isLiveActivity) {
+                        Modifier.border(width = 1.dp, brush = activeRimBrush, shape = capsuleShape)
+                    } else {
+                        Modifier.border(width = 1.dp, color = palette.glassBorder, shape = capsuleShape)
+                    }
+                )
         ) {
             Column(
                 modifier = Modifier
@@ -1230,7 +1605,8 @@ private fun ChatGptFloatingComposer(
                         composerState.attachedImageBitmap?.let { bmp ->
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
-                                color = palette.surfaceHigh
+                                color = palette.surfaceHigh,
+                                border = BorderStroke(1.dp, palette.borderSubtle)
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -1262,7 +1638,8 @@ private fun ChatGptFloatingComposer(
                         composerState.attachedDocument?.let { doc ->
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
-                                color = palette.surfaceHigh
+                                color = palette.surfaceHigh,
+                                border = BorderStroke(1.dp, palette.borderSubtle)
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -1304,7 +1681,11 @@ private fun ChatGptFloatingComposer(
                 ) {
                     if (composerState.text.isEmpty()) {
                         Text(
-                            text = "Ask OXY 4.1",
+                            text = when (composerState.selectedToolMode) {
+                                OxyToolMode.DEEP_RESEARCH -> "Research any topic with AI Browser…"
+                                OxyToolMode.SEARCH -> "Search the web…"
+                                else -> "Ask OXY 4.1"
+                            },
                             style = MaterialTheme.typography.bodyLarge,
                             color = palette.textSecondary
                         )
@@ -1313,7 +1694,7 @@ private fun ChatGptFloatingComposer(
                         value = composerState.text,
                         onValueChange = onTextChange,
                         textStyle = MaterialTheme.typography.bodyLarge.copy(color = palette.textPrimary),
-                        cursorBrush = SolidColor(palette.accentCta),
+                        cursorBrush = SolidColor(palette.geminiBlue),
                         maxLines = 5,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1324,11 +1705,28 @@ private fun ChatGptFloatingComposer(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    // Edge-faded scrollable pill strip prevents any harsh half-clipped pill edge beside the mic button
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                            .drawWithContent {
+                                drawContent()
+                                drawRect(
+                                    brush = Brush.horizontalGradient(
+                                        0.0f to Color.Black,
+                                        0.84f to Color.Black,
+                                        1.0f to Color.Transparent
+                                    ),
+                                    blendMode = BlendMode.DstIn
+                                )
+                            }
+                            .horizontalScroll(rememberScrollState())
+                            .padding(end = 18.dp)
                     ) {
                         Surface(
                             shape = CircleShape,
@@ -1349,14 +1747,16 @@ private fun ChatGptFloatingComposer(
                         }
 
                         val searchActive = composerState.selectedToolMode == OxyToolMode.SEARCH
-                        val nonDefaultTool = composerState.selectedToolMode != OxyToolMode.AUTO &&
-                            composerState.selectedToolMode != OxyToolMode.SEARCH
+                        val researchActive = composerState.selectedToolMode == OxyToolMode.DEEP_RESEARCH
+                        val customToolMode = composerState.selectedToolMode != OxyToolMode.AUTO &&
+                            composerState.selectedToolMode != OxyToolMode.SEARCH &&
+                            composerState.selectedToolMode != OxyToolMode.DEEP_RESEARCH
 
-                        if (nonDefaultTool) {
+                        if (customToolMode) {
                             Surface(
                                 shape = CircleShape,
-                                color = palette.blue.copy(alpha = 0.16f),
-                                border = BorderStroke(1.dp, palette.blue.copy(alpha = 0.4f)),
+                                color = palette.geminiSurface,
+                                border = BorderStroke(1.dp, palette.geminiBlue.copy(alpha = 0.45f)),
                                 modifier = Modifier.clickable(onClick = onResetToolMode)
                             ) {
                                 Row(
@@ -1366,53 +1766,144 @@ private fun ChatGptFloatingComposer(
                                     Text(
                                         text = composerState.selectedToolMode.label,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = palette.blue
+                                        color = palette.geminiBlue
                                     )
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Icon(
                                         imageVector = Icons.Rounded.Close,
                                         contentDescription = "Clear tool mode",
-                                        tint = palette.blue,
+                                        tint = palette.geminiBlue,
                                         modifier = Modifier.size(13.dp)
                                     )
                                 }
                             }
-                        } else {
-                            Surface(
-                                shape = CircleShape,
-                                color = if (searchActive) palette.blue.copy(alpha = 0.16f) else Color.Transparent,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (searchActive) palette.blue.copy(alpha = 0.45f) else palette.border
-                                ),
-                                modifier = Modifier
-                                    .clickable(onClick = onToggleWebSearch)
-                                    .testTag("composer_search_toggle")
+                        }
+
+                        Surface(
+                            shape = CircleShape,
+                            color = if (searchActive) palette.geminiSurface else Color.Transparent,
+                            border = BorderStroke(
+                                1.dp,
+                                if (searchActive) palette.geminiBlue.copy(alpha = 0.50f) else palette.borderSubtle
+                            ),
+                            modifier = Modifier
+                                .clickable(onClick = onToggleWebSearch)
+                                .testTag("composer_search_toggle")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Language,
-                                        contentDescription = "Toggle web search",
-                                        tint = if (searchActive) palette.blue else palette.textSecondary,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(5.dp))
-                                    Text(
-                                        text = "Search",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (searchActive) palette.blue else palette.textSecondary
-                                    )
-                                }
+                                Icon(
+                                    imageVector = Icons.Rounded.Language,
+                                    contentDescription = "Toggle web search",
+                                    tint = if (searchActive) palette.geminiBlue else palette.textSecondary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = "Search",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (searchActive) palette.geminiBlue else palette.textSecondary
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = CircleShape,
+                            color = if (researchActive) palette.geminiSurface else Color.Transparent,
+                            border = BorderStroke(
+                                1.dp,
+                                if (researchActive) palette.geminiBlue.copy(alpha = 0.55f) else palette.borderSubtle
+                            ),
+                            modifier = Modifier
+                                .clickable(onClick = onToggleDeepResearch)
+                                .testTag("composer_research_toggle")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.TravelExplore,
+                                    contentDescription = "Toggle Deep Research",
+                                    tint = if (researchActive) palette.geminiBlue else palette.textSecondary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = "Research",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (researchActive) palette.geminiBlue else palette.textSecondary
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = CircleShape,
+                            color = if (isAiBrowsing) palette.geminiSurface else Color.Transparent,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isAiBrowsing) palette.geminiBlue.copy(alpha = 0.50f) else palette.borderSubtle
+                            ),
+                            modifier = Modifier
+                                .clickable(onClick = onOpenBrowser)
+                                .testTag("composer_browser_button")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Public,
+                                    contentDescription = "Open AI Browser",
+                                    tint = if (isAiBrowsing) palette.geminiBlue else palette.textSecondary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = "Browser",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (isAiBrowsing) palette.geminiBlue else palette.textSecondary
+                                )
+                            }
+                        }
+
+                        val deepThinkActive = composerState.deepThinkEnabled
+                        Surface(
+                            shape = CircleShape,
+                            color = if (deepThinkActive) palette.greenSoft else Color.Transparent,
+                            border = BorderStroke(
+                                1.dp,
+                                if (deepThinkActive) palette.green.copy(alpha = 0.50f) else palette.borderSubtle
+                            ),
+                            modifier = Modifier
+                                .clickable(onClick = onToggleDeepThink)
+                                .testTag("composer_deep_think_toggle")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Psychology,
+                                    contentDescription = "Toggle Deep Think",
+                                    tint = if (deepThinkActive) palette.green else palette.textSecondary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = "Deep Think",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (deepThinkActive) palette.green else palette.textSecondary
+                                )
                             }
                         }
                     }
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         IconButton(
                             onClick = onVoiceClick,
@@ -1442,16 +1933,15 @@ private fun ChatGptFloatingComposer(
                             )
                         }
 
+                        // Authentic ChatGPT / Gemini solid high-contrast send button
+                        val sendEnabled = isStreaming || canSend
                         Surface(
                             shape = CircleShape,
-                            color = when {
-                                isStreaming -> palette.accentCta
-                                canSend -> palette.accentCta
-                                else -> palette.surfaceHigh
-                            },
+                            color = if (sendEnabled) palette.accentCta else palette.surfaceHigh,
                             modifier = Modifier
+                                .padding(start = 2.dp)
                                 .size(36.dp)
-                                .clickable(enabled = isStreaming || canSend) {
+                                .clickable(enabled = sendEnabled) {
                                     if (isStreaming) onStop() else onSend()
                                 }
                                 .testTag(if (isStreaming) "stop_stream_button" else "send_message_button")
@@ -1460,7 +1950,7 @@ private fun ChatGptFloatingComposer(
                                 Icon(
                                     imageVector = if (isStreaming) Icons.Rounded.Stop else Icons.Rounded.ArrowUpward,
                                     contentDescription = if (isStreaming) "Stop generating" else "Send message",
-                                    tint = if (isStreaming || canSend) palette.onAccentCta else palette.textTertiary,
+                                    tint = if (sendEnabled) palette.onAccentCta else palette.textTertiary,
                                     modifier = Modifier.size(20.dp)
                                 )
                             }

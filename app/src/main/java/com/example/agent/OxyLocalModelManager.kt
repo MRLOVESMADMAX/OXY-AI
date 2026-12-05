@@ -1,11 +1,14 @@
 package com.example.agent
 
+import android.app.ActivityManager
 import android.content.Context
 import android.os.StatFs
 import android.util.Log
+import com.example.data.model.DeviceRamInfo
 import com.example.data.model.DownloadableModelSpec
 import com.example.data.model.InstalledLocalModel
 import com.example.data.model.LocalModelFormat
+import com.example.data.model.ModelDownloadPhase
 import com.example.data.model.ModelDownloadProgress
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -21,7 +24,7 @@ import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "OxyLocalModelManager"
-private val ALLOWED_MODEL_EXTENSIONS = setOf("task", "litertlm", "bin", "gguf")
+private val ALLOWED_MODEL_EXTENSIONS = setOf("task", "litertlm", "bin")
 private const val MIN_VALID_MODEL_BYTES = 64L * 1024L
 
 class OxyLocalModelManager(
@@ -33,7 +36,8 @@ class OxyLocalModelManager(
         .followSslRedirects(true)
         .build()
 ) {
-    private val modelsDir = File(context.applicationContext.filesDir, "oxy_models").apply {
+    private val appContext = context.applicationContext
+    private val modelsDir = File(appContext.filesDir, "oxy_models").apply {
         if (!exists()) mkdirs()
     }
 
@@ -50,26 +54,41 @@ class OxyLocalModelManager(
         refreshInstalledModels()
     }
 
+    fun inspectDeviceRam(): DeviceRamInfo {
+        return runCatching {
+            val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                ?: return@runCatching DeviceRamInfo()
+            val info = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(info)
+            val gb = 1024f * 1024f * 1024f
+            DeviceRamInfo(
+                totalRamGb = (info.totalMem / gb).coerceAtLeast(0f),
+                availableRamGb = (info.availMem / gb).coerceAtLeast(0f)
+            )
+        }.getOrDefault(DeviceRamInfo())
+    }
+
     fun refreshInstalledModels() {
+        modelsDir.listFiles()?.forEach { file ->
+            if (file.isFile && com.example.data.model.OxyOpenSourceModelSpec.isDeprecatedSmallModelFileName(file.name)) {
+                runCatching { file.delete() }
+            }
+        }
         val list = modelsDir.listFiles()
             ?.filter { file ->
                 file.isFile &&
                     !file.name.endsWith(".part") &&
-                    file.length() > 0L &&
-                    file.extension.lowercase() in ALLOWED_MODEL_EXTENSIONS
+                    file.length() >= MIN_VALID_MODEL_BYTES &&
+                    file.extension.lowercase() in ALLOWED_MODEL_EXTENSIONS &&
+                    !com.example.data.model.OxyOpenSourceModelSpec.isDeprecatedSmallModelFileName(file.name)
             }
             ?.sortedByDescending { it.lastModified() }
             ?.map { file ->
-                val format = if (file.extension.equals("gguf", ignoreCase = true)) {
-                    LocalModelFormat.GGUF
-                } else {
-                    LocalModelFormat.MEDIAPIPE_TASK
-                }
                 InstalledLocalModel(
                     fileName = file.name,
                     absolutePath = file.absolutePath,
                     sizeBytes = file.length(),
-                    format = format,
+                    format = LocalModelFormat.fromExtension(file.extension),
                     lastModifiedMs = file.lastModified()
                 )
             }
@@ -77,24 +96,39 @@ class OxyLocalModelManager(
         _installedModels.value = list
     }
 
-    suspend fun downloadModel(spec: DownloadableModelSpec): Result<InstalledLocalModel> =
-        downloadFromUrl(
-            modelId = spec.id,
-            fileName = spec.fileName,
-            url = spec.downloadUrl
-        )
+    fun clearDownloadStatus() {
+        if (_downloadProgress.value?.isDownloading != true) {
+            _downloadProgress.value = null
+        }
+    }
+
+    suspend fun downloadModel(spec: DownloadableModelSpec): Result<InstalledLocalModel> {
+        val candidateUrls = (listOf(spec.downloadUrl) + spec.fallbackUrls).distinct()
+        var lastResult: Result<InstalledLocalModel>? = null
+        for (url in candidateUrls) {
+            val attempt = downloadFromUrl(
+                modelId = spec.id,
+                fileName = spec.fileName,
+                url = url
+            )
+            if (attempt.isSuccess) return attempt
+            if (attempt.exceptionOrNull() is CancellationException) return attempt
+            lastResult = attempt
+        }
+        return lastResult ?: Result.failure(IllegalStateException("No download URL configured for ${spec.title}"))
+    }
 
     suspend fun downloadCustomUrl(rawUrl: String): Result<InstalledLocalModel> {
         val cleanUrl = rawUrl.trim()
         if (!cleanUrl.startsWith("https://") && !cleanUrl.startsWith("http://")) {
-            return Result.failure(IllegalArgumentException("Enter a valid https:// HuggingFace or direct model URL."))
+            return Result.failure(IllegalArgumentException("Enter a valid https:// HuggingFace or direct .task URL."))
         }
         val pathPart = cleanUrl.substringBefore("?").substringAfterLast("/").trim()
         val sanitizedName = pathPart.replace(Regex("[^A-Za-z0-9._\\-]"), "_")
         val ext = sanitizedName.substringAfterLast('.', "").lowercase()
         if (ext !in ALLOWED_MODEL_EXTENSIONS) {
             return Result.failure(
-                IllegalArgumentException("Only model data files (.task, .litertlm, .bin, .gguf) can be downloaded.")
+                IllegalArgumentException("Only in-app model files (.task, .litertlm, .bin) are supported.")
             )
         }
         val safeName = sanitizedName.ifBlank { "custom_model.$ext" }
@@ -115,6 +149,7 @@ class OxyLocalModelManager(
         val partFile = File(modelsDir, "$safeFileName.part")
 
         try {
+            activeCall?.cancel()
             val request = Request.Builder()
                 .url(url)
                 .header("User-Agent", "OXY-4.1-Android/1.0")
@@ -129,13 +164,14 @@ class OxyLocalModelManager(
                 bytesDownloaded = 0L,
                 totalBytes = -1L,
                 speedBytesPerSec = 0L,
-                isDownloading = true
+                isDownloading = true,
+                phase = ModelDownloadPhase.DOWNLOADING
             )
 
             call.execute().use { response ->
                 if (!response.isSuccessful) {
                     val codeMsg = if (response.code == 401 || response.code == 403) {
-                        "Repository requires auth/gated license (HTTP ${response.code}). Pick a public model from the catalog."
+                        "Model repository requires access or returned HTTP ${response.code}. Pick another model from the list."
                     } else {
                         "Download failed (HTTP ${response.code})"
                     }
@@ -146,9 +182,26 @@ class OxyLocalModelManager(
                         totalBytes = -1L,
                         speedBytesPerSec = 0L,
                         isDownloading = false,
+                        phase = ModelDownloadPhase.ERROR,
                         error = codeMsg
                     )
                     return@withContext Result.failure(IllegalStateException(codeMsg))
+                }
+
+                val contentType = response.header("Content-Type").orEmpty().lowercase()
+                if ("text/html" in contentType) {
+                    val msg = "Download URL returned an HTML webpage instead of .task model weights."
+                    _downloadProgress.value = ModelDownloadProgress(
+                        modelId = modelId,
+                        fileName = safeFileName,
+                        bytesDownloaded = 0L,
+                        totalBytes = -1L,
+                        speedBytesPerSec = 0L,
+                        isDownloading = false,
+                        phase = ModelDownloadPhase.ERROR,
+                        error = msg
+                    )
+                    return@withContext Result.failure(IllegalStateException(msg))
                 }
 
                 val body = response.body ?: throw IllegalStateException("Empty download stream")
@@ -164,13 +217,16 @@ class OxyLocalModelManager(
                         totalBytes = totalBytes,
                         speedBytesPerSec = 0L,
                         isDownloading = false,
+                        phase = ModelDownloadPhase.ERROR,
                         error = msg
                     )
                     return@withContext Result.failure(IllegalStateException(msg))
                 }
+
                 var downloaded = 0L
                 val startTime = System.currentTimeMillis()
                 var lastEmitTime = startTime
+                var checkedMagicBytes = false
 
                 body.byteStream().use { input ->
                     FileOutputStream(partFile).use { output ->
@@ -178,6 +234,13 @@ class OxyLocalModelManager(
                         while (coroutineContext[Job]?.isActive != false) {
                             val read = input.read(buffer)
                             if (read == -1) break
+                            if (!checkedMagicBytes && read > 0) {
+                                checkedMagicBytes = true
+                                val head = String(buffer, 0, minOf(read, 256), Charsets.UTF_8).trimStart().lowercase()
+                                if (head.startsWith("<!doctype html") || head.startsWith("<html")) {
+                                    throw IllegalStateException("URL served an HTML page instead of binary .task weights.")
+                                }
+                            }
                             output.write(buffer, 0, read)
                             downloaded += read
 
@@ -191,7 +254,8 @@ class OxyLocalModelManager(
                                     bytesDownloaded = downloaded,
                                     totalBytes = totalBytes,
                                     speedBytesPerSec = speed,
-                                    isDownloading = true
+                                    isDownloading = true,
+                                    phase = ModelDownloadPhase.DOWNLOADING
                                 )
                                 lastEmitTime = now
                             }
@@ -201,13 +265,6 @@ class OxyLocalModelManager(
 
                 if (coroutineContext[Job]?.isActive == false) {
                     partFile.delete()
-                    _downloadProgress.value = null
-                    return@withContext Result.failure(CancellationException("Download cancelled"))
-                }
-
-                if (downloaded < MIN_VALID_MODEL_BYTES) {
-                    partFile.delete()
-                    val msg = "Downloaded file was too small ($downloaded bytes) — URL may point to a webpage instead of model weights."
                     _downloadProgress.value = ModelDownloadProgress(
                         modelId = modelId,
                         fileName = safeFileName,
@@ -215,6 +272,22 @@ class OxyLocalModelManager(
                         totalBytes = totalBytes,
                         speedBytesPerSec = 0L,
                         isDownloading = false,
+                        phase = ModelDownloadPhase.CANCELLED
+                    )
+                    return@withContext Result.failure(CancellationException("Download cancelled"))
+                }
+
+                if (downloaded < MIN_VALID_MODEL_BYTES) {
+                    partFile.delete()
+                    val msg = "Downloaded file was incomplete ($downloaded bytes) — check your internet connection or URL."
+                    _downloadProgress.value = ModelDownloadProgress(
+                        modelId = modelId,
+                        fileName = safeFileName,
+                        bytesDownloaded = downloaded,
+                        totalBytes = totalBytes,
+                        speedBytesPerSec = 0L,
+                        isDownloading = false,
+                        phase = ModelDownloadPhase.ERROR,
                         error = msg
                     )
                     return@withContext Result.failure(IllegalStateException(msg))
@@ -228,24 +301,36 @@ class OxyLocalModelManager(
             }
 
             refreshInstalledModels()
-            _downloadProgress.value = null
+            _downloadProgress.value = ModelDownloadProgress(
+                modelId = modelId,
+                fileName = safeFileName,
+                bytesDownloaded = finalFile.length(),
+                totalBytes = finalFile.length(),
+                speedBytesPerSec = 0L,
+                isDownloading = false,
+                phase = ModelDownloadPhase.COMPLETED
+            )
 
             val installed = _installedModels.value.firstOrNull { it.fileName == safeFileName }
                 ?: InstalledLocalModel(
                     fileName = safeFileName,
                     absolutePath = finalFile.absolutePath,
                     sizeBytes = finalFile.length(),
-                    format = if (safeFileName.endsWith(".gguf", ignoreCase = true)) {
-                        LocalModelFormat.GGUF
-                    } else {
-                        LocalModelFormat.MEDIAPIPE_TASK
-                    },
+                    format = LocalModelFormat.fromExtension(finalFile.extension),
                     lastModifiedMs = finalFile.lastModified()
                 )
             Result.success(installed)
         } catch (e: CancellationException) {
             partFile.delete()
-            _downloadProgress.value = null
+            _downloadProgress.value = ModelDownloadProgress(
+                modelId = modelId,
+                fileName = safeFileName,
+                bytesDownloaded = 0L,
+                totalBytes = -1L,
+                speedBytesPerSec = 0L,
+                isDownloading = false,
+                phase = ModelDownloadPhase.CANCELLED
+            )
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Model download error for $fileName", e)
@@ -258,6 +343,7 @@ class OxyLocalModelManager(
                 totalBytes = -1L,
                 speedBytesPerSec = 0L,
                 isDownloading = false,
+                phase = ModelDownloadPhase.ERROR,
                 error = msg
             )
             Result.failure(e)
@@ -268,12 +354,16 @@ class OxyLocalModelManager(
 
     fun cancelDownload() {
         runCatching { activeCall?.cancel() }
-        _downloadProgress.value = null
+        _downloadProgress.value = _downloadProgress.value?.copy(
+            isDownloading = false,
+            phase = ModelDownloadPhase.CANCELLED
+        )
     }
 
     fun deleteModel(fileName: String): Boolean {
-        val target = File(modelsDir, File(fileName).name)
-        val part = File(modelsDir, "${File(fileName).name}.part")
+        val cleanName = File(fileName).name
+        val target = File(modelsDir, cleanName)
+        val part = File(modelsDir, "$cleanName.part")
         if (part.exists()) part.delete()
         val deleted = if (target.exists()) target.delete() else false
         refreshInstalledModels()

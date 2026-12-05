@@ -302,3 +302,77 @@ test("Owner can use DEEP_RESEARCH mode and edit sent message content", async () 
   );
 });
 
+test("Owner can save assistant messages with branches and activeBranchIndex (Kotlin-mirrored) and bounds are enforced", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const past = new Date(Date.now() - 2000);
+
+  await assertSucceeds(
+    aliceDb.doc(`users/${ALICE_UID}/conversations/conv_br`).set({
+      userId: ALICE_UID,
+      title: "Nearby Bank",
+      personaId: "builtin_oxy_core",
+      pinned: false,
+      lastMessagePreview: "find me nearest bank",
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+
+  // Exact payload from OxyFirestoreRepository.addMessage for assistant role
+  await assertSucceeds(
+    aliceDb.doc(`users/${ALICE_UID}/conversations/conv_br/messages/msg_a1`).set({
+      userId: ALICE_UID,
+      role: "assistant",
+      content: "Here are the nearest banks with distances in km.",
+      toolMode: "SEARCH",
+      engineUsed: "OXY 4.1 Flagship • 18 tok/s • 1.2s",
+      traceSteps: [{ title: "Local Search", detail: "Found 3 banks", status: "DONE", durationMs: 320 }],
+      sources: [{ title: "SBI Branch", url: "https://www.openstreetmap.org/?mlat=22.98&mlon=72.59" }],
+      branches: [
+        {
+          content: "Here are the nearest banks with distances in km.",
+          engineUsed: "OXY 4.1 Flagship • 18 tok/s • 1.2s",
+          traceSteps: [{ title: "Local Search", detail: "Found 3 banks", status: "DONE", durationMs: 320 }],
+          sources: [{ title: "SBI Branch", url: "https://www.openstreetmap.org/?mlat=22.98&mlon=72.59" }],
+          createdAtMs: Date.now() - 1000,
+        },
+      ],
+      activeBranchIndex: 0,
+      createdAt: past,
+    })
+  );
+
+  // Exact payload from OxyFirestoreRepository.updateMessageBranches
+  await assertSucceeds(
+    aliceDb.doc(`users/${ALICE_UID}/conversations/conv_br/messages/msg_a1`).update({
+      content: "Regenerated bank answer.",
+      engineUsed: "OXY 4.1 Flagship • 20 tok/s • 1.0s",
+      traceSteps: [],
+      sources: [],
+      branches: [
+        { content: "Here are the nearest banks with distances in km.", engineUsed: "OXY 4.1", traceSteps: [], sources: [], createdAtMs: 1 },
+        { content: "Regenerated bank answer.", engineUsed: "OXY 4.1", traceSteps: [], sources: [], createdAtMs: 2 },
+      ],
+      activeBranchIndex: 1,
+    })
+  );
+
+  // Reject out-of-range activeBranchIndex and oversized branches list (>10)
+  await assertFails(
+    aliceDb.doc(`users/${ALICE_UID}/conversations/conv_br/messages/msg_a1`).update({
+      activeBranchIndex: -1,
+    })
+  );
+  await assertFails(
+    aliceDb.doc(`users/${ALICE_UID}/conversations/conv_br/messages/msg_a1`).update({
+      activeBranchIndex: 10,
+    })
+  );
+  await assertFails(
+    aliceDb.doc(`users/${ALICE_UID}/conversations/conv_br/messages/msg_a1`).update({
+      branches: Array.from({ length: 11 }, (_, idx) => ({ content: `b${idx}` })),
+    })
+  );
+});
+
+

@@ -1,13 +1,14 @@
 <resources>
     <string name="app_name">OXY 4.1</string>
-    <string name="oxy_tagline">Open-Source AI by MR_GAMING1141</string>
+    <string name="oxy_tagline">Open-Source Offline AI by MR_GAMING1141</string>
     <string name="sign_in_google">Continue with Google</string>
-    <string name="continue_as_guest">Continue as Guest</string>
-    <string name="sign_in_subtitle">Open-source on-device AI, 16K context local servers, and optional cloud sync.</string>
+    <string name="continue_local_account">Continue with Local Account</string>
+    <string name="sign_in_subtitle">100% offline .task AI models on your phone with local profile or optional Google sync.</string>
     <string name="composer_placeholder">Ask OXY 4.1</string>
     <string name="new_chat">New chat</string>
     <string name="agent_studio">Agent Studio</string>
-    <string name="engine_settings">Models &amp; Settings</string>
+    <string name="offline_models">Offline Models</string>
+    <string name="engine_settings">Settings</string>
     <string name="history_search_placeholder">Search</string>
     <string name="live_preview">Preview</string>
     <string name="copy_code">Copy code</string>
@@ -16,9 +17,8 @@
     <string name="listen_aloud">Listen</string>
     <string name="save_memory">Remember</string>
     <string name="regenerate">Retry</string>
-    <string name="test_connection">Ping &amp; Scan</string>
     <string name="sign_out">Sign Out</string>
-    <string name="offline_banner">You are offline. On-device &amp; localhost (127.0.0.1) models stay available.</string>
+    <string name="offline_banner">Offline mode — On-device .task models stay ready</string>
     <string name="voice_chat_title">OXY 4.1 Voice Mode</string>
     <string name="deep_research">Deep Research</string>
 </resources>

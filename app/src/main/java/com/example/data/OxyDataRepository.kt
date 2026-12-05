@@ -62,6 +62,13 @@ interface OxyDataRepository {
         newContent: String
     ): Result<Unit>
 
+    suspend fun updateMessageBranches(
+        conversationId: String,
+        messageId: String,
+        branches: List<com.example.data.model.MessageBranch>,
+        activeBranchIndex: Int
+    ): Result<Unit>
+
     suspend fun deleteMessages(
         conversationId: String,
         messageIds: List<String>
@@ -103,8 +110,11 @@ interface OxyDataRepository {
  * Pure on-device repository used when running OXY 4.1 in Guest Mode without login.
  * Makes zero Firestore calls and persists guest data locally in app-private storage.
  */
-class OxyLocalGuestRepository(context: Context) : OxyDataRepository {
-    private val storageFile = File(context.applicationContext.filesDir, "oxy_guest_store.json")
+class OxyLocalGuestRepository(
+    context: Context,
+    storeFileName: String = "oxy_guest_store.json"
+) : OxyDataRepository {
+    private val storageFile = File(context.applicationContext.filesDir, storeFileName)
     private val mutex = Mutex()
 
     private val conversationsFlow = MutableStateFlow<List<Conversation>>(emptyList())
@@ -209,6 +219,20 @@ class OxyLocalGuestRepository(context: Context) : OxyDataRepository {
             attachmentSummary = attachmentSummary?.trim()?.takeIf { it.isNotBlank() }?.take(300),
             traceSteps = traceSteps.take(20).map { it.toMap() },
             sources = sources.take(20).map { it.toMap() },
+            branches = if (role == "assistant") {
+                listOf(
+                    com.example.data.model.MessageBranch(
+                        content = content.trim().ifBlank { "(empty)" }.take(50000),
+                        engineUsed = engineUsed.take(80),
+                        traceSteps = traceSteps.take(20).map { it.toMap() },
+                        sources = sources.take(20).map { it.toMap() },
+                        createdAtMs = System.currentTimeMillis()
+                    ).toMap()
+                )
+            } else {
+                emptyList()
+            },
+            activeBranchIndex = 0,
             createdAt = now
         )
         val currentList = messagesByConvFlow.value[conversationId].orEmpty()
@@ -226,7 +250,44 @@ class OxyLocalGuestRepository(context: Context) : OxyDataRepository {
         if (clean.isBlank()) return@withLock Result.failure(IllegalArgumentException("Message content cannot be blank"))
         val currentList = messagesByConvFlow.value[conversationId].orEmpty()
         val updated = currentList.map { msg ->
-            if (msg.id == messageId) msg.copy(content = clean) else msg
+            if (msg.id == messageId) {
+                val existingBranches = msg.parsedBranches().toMutableList()
+                val updatedBranches = if (existingBranches.isNotEmpty()) {
+                    val idx = msg.activeBranchIndex.coerceIn(0, existingBranches.lastIndex)
+                    existingBranches[idx] = existingBranches[idx].copy(content = clean)
+                    existingBranches.map { it.toMap() }
+                } else {
+                    msg.branches
+                }
+                msg.copy(content = clean, branches = updatedBranches)
+            } else msg
+        }
+        messagesByConvFlow.value = messagesByConvFlow.value + (conversationId to updated)
+        persistToDisk()
+        Result.success(Unit)
+    }
+
+    override suspend fun updateMessageBranches(
+        conversationId: String,
+        messageId: String,
+        branches: List<com.example.data.model.MessageBranch>,
+        activeBranchIndex: Int
+    ): Result<Unit> = mutex.withLock {
+        if (branches.isEmpty()) return@withLock Result.failure(IllegalArgumentException("Branches cannot be empty"))
+        val safeIdx = activeBranchIndex.coerceIn(0, branches.lastIndex)
+        val active = branches[safeIdx]
+        val currentList = messagesByConvFlow.value[conversationId].orEmpty()
+        val updated = currentList.map { msg ->
+            if (msg.id == messageId) {
+                msg.copy(
+                    content = active.content,
+                    engineUsed = active.engineUsed,
+                    traceSteps = active.traceSteps,
+                    sources = active.sources,
+                    branches = branches.map { it.toMap() },
+                    activeBranchIndex = safeIdx
+                )
+            } else msg
         }
         messagesByConvFlow.value = messagesByConvFlow.value + (conversationId to updated)
         persistToDisk()
@@ -537,6 +598,18 @@ class OxyLocalGuestRepository(context: Context) : OxyDataRepository {
                                 })
                             }
                         })
+                        if (m.branches.isNotEmpty()) {
+                            put("activeBranchIndex", m.activeBranchIndex)
+                            put("branches", JSONArray().apply {
+                                m.parsedBranches().forEach { b ->
+                                    put(JSONObject().apply {
+                                        put("content", b.content)
+                                        put("engineUsed", b.engineUsed)
+                                        put("createdAtMs", b.createdAtMs)
+                                    })
+                                }
+                            })
+                        }
                         put("createdAtSec", m.createdAt?.seconds ?: 0L)
                     })
                 }
@@ -610,6 +683,20 @@ class OxyLocalGuestRepository(context: Context) : OxyDataRepository {
                     srcs.add(mapOf("title" to s.optString("title"), "url" to s.optString("url")))
                 }
             }
+            val parsedBranches = mutableListOf<Map<String, Any?>>()
+            val brArr = o.optJSONArray("branches")
+            if (brArr != null) {
+                for (j in 0 until brArr.length()) {
+                    val b = brArr.getJSONObject(j)
+                    parsedBranches.add(
+                        mapOf(
+                            "content" to b.optString("content"),
+                            "engineUsed" to b.optString("engineUsed"),
+                            "createdAtMs" to b.optLong("createdAtMs", 0L)
+                        )
+                    )
+                }
+            }
             list.add(
                 ChatMessage(
                     id = o.optString("id"),
@@ -621,6 +708,8 @@ class OxyLocalGuestRepository(context: Context) : OxyDataRepository {
                     attachmentSummary = o.optString("attachmentSummary").takeIf { it.isNotBlank() },
                     traceSteps = steps,
                     sources = srcs,
+                    branches = parsedBranches,
+                    activeBranchIndex = o.optInt("activeBranchIndex", 0),
                     createdAt = Timestamp(o.optLong("createdAtSec", 0L), 0)
                 )
             )
