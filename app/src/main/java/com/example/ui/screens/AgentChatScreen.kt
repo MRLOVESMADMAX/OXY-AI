@@ -73,9 +73,9 @@ import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.TravelExplore
-import androidx.compose.material.icons.rounded.VolumeOff
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -117,15 +117,18 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import com.example.R
 import com.example.agent.CodePatchBlock
 import com.example.agent.OxyMediaLoader
 import com.example.agent.OxyOnDeviceRunner
+import com.example.agent.ResearchBrowserPane
 import com.example.agent.ResearchBrowserState
 import com.example.core.OxyLocationService
 import com.example.data.model.AgentPersona
@@ -170,32 +173,32 @@ private data class StarterChipData(
 private fun rememberStarterPills(palette: OxyPalette): List<StarterChipData> = remember(palette) {
     listOf(
         StarterChipData(
+            icon = Icons.Rounded.Code,
+            label = "Build HTML app",
+            prompt = "Build a sleek interactive scientific calculator in a single HTML file with clean CSS and JavaScript.",
+            toolMode = OxyToolMode.AUTO,
+            tint = palette.green
+        ),
+        StarterChipData(
             icon = Icons.Rounded.TravelExplore,
-            label = "Deep Research",
-            prompt = "Research the latest breakthroughs in on-device AI and small language models on Android, and summarize key findings with sources.",
+            label = "Web Research",
+            prompt = "Research the latest breakthroughs in on-device AI models on Android and summarize key findings with sources.",
             toolMode = OxyToolMode.DEEP_RESEARCH,
-            tint = palette.geminiCyan
+            tint = palette.blue
         ),
         StarterChipData(
             icon = Icons.Rounded.Hub,
             label = "Analyze GitHub",
             prompt = "Read this GitHub: https://github.com/tashfeenahmed/freellmapi",
             toolMode = OxyToolMode.GITHUB,
-            tint = palette.green
-        ),
-        StarterChipData(
-            icon = Icons.Rounded.Code,
-            label = "Build HTML app",
-            prompt = "Build a sleek interactive scientific calculator in a single HTML file with modern CSS and JavaScript so I can run Live Preview.",
-            toolMode = OxyToolMode.AUTO,
-            tint = palette.geminiBlue
+            tint = palette.textSecondary
         ),
         StarterChipData(
             icon = Icons.Rounded.AutoAwesome,
-            label = "Hinglish ideas",
-            prompt = "Give me 5 viral Hinglish content & startup ideas for MR_GAMING1141's OXY 4.1 open-source offline AI launch",
+            label = "Explain simply",
+            prompt = "Explain how Wi-Fi 7 works in simple bullet points with real-world examples.",
             toolMode = OxyToolMode.AUTO,
-            tint = palette.geminiViolet
+            tint = palette.amber
         )
     )
 }
@@ -270,6 +273,12 @@ fun AgentChatScreen(
     onSummarizeBrowserPage: (url: String, title: String, domText: String) -> Unit = { _, _, _ -> },
     onAskAboutBrowserPage: (url: String, title: String, domText: String) -> Unit = { _, _, _ -> },
     onFetchBrowserReaderText: (suspend (String) -> Pair<String, String>?)? = null,
+    onToggleSideBrainEnabled: (Boolean) -> Unit = {},
+    onSelectBrowserPane: (ResearchBrowserPane) -> Unit = {},
+    onRunSideBrainMission: (goal: String, includeCurrentPage: Boolean, forceWebBrowse: Boolean, keepInBackground: Boolean) -> Unit = { _, _, _, _ -> },
+    onAnalyzeBrowserPageWithSideBrain: (url: String, title: String, domText: String) -> Unit = { _, _, _ -> },
+    onStopSideBrain: () -> Unit = {},
+    onSendSideBrainToChat: () -> Unit = {},
     pendingLocationRequest: PendingLocationRequest? = null,
     onResolveLocationWithGps: () -> Unit = {},
     onLocationPermissionDenied: () -> Unit = {},
@@ -358,18 +367,22 @@ fun AgentChatScreen(
             .background(palette.bg),
         contentAlignment = Alignment.TopCenter
     ) {
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 760.dp)
                 .imePadding()
         ) {
-            Box(modifier = Modifier.fillMaxSize()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
                 when {
                     messagesState is DataLoadState.Loading -> {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator(
-                                color = palette.geminiCyan,
+                                color = palette.green,
                                 strokeWidth = 2.dp,
                                 modifier = Modifier.size(28.dp)
                             )
@@ -380,8 +393,7 @@ fun AgentChatScreen(
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(horizontal = 24.dp, vertical = 24.dp)
-                                .padding(bottom = 120.dp),
+                                .padding(horizontal = 24.dp, vertical = 24.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Surface(
@@ -416,10 +428,10 @@ fun AgentChatScreen(
                             contentPadding = PaddingValues(
                                 start = 16.dp,
                                 end = 16.dp,
-                                top = 16.dp,
-                                bottom = 152.dp
+                                top = 14.dp,
+                                bottom = 20.dp
                             ),
-                            verticalArrangement = Arrangement.spacedBy(22.dp),
+                            verticalArrangement = Arrangement.spacedBy(20.dp),
                             modifier = Modifier
                                 .fillMaxSize()
                                 .testTag("chat_message_list")
@@ -552,16 +564,10 @@ fun AgentChatScreen(
 
             Column(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .background(
-                        Brush.verticalGradient(
-                            0.0f to Color.Transparent,
-                            0.34f to palette.bg.copy(alpha = if (palette.isLight) 0.42f else 0.48f),
-                            1.0f to palette.bg.copy(alpha = if (palette.isLight) 0.86f else 0.90f)
-                        )
-                    )
+                    .background(palette.bg)
             ) {
+                HorizontalDivider(color = palette.borderSubtle, thickness = 0.75.dp)
                 AnimatedVisibility(visible = composerState.errorMessage != null) {
                     val errText = composerState.errorMessage.orEmpty()
                     val showOfflineModelsShortcut = composerState.missingModelRequired ||
@@ -718,7 +724,14 @@ fun AgentChatScreen(
             onPageUpdate = onBrowserPageUpdate,
             onSummarizePage = onSummarizeBrowserPage,
             onAskAboutPage = onAskAboutBrowserPage,
-            onFetchReaderText = onFetchBrowserReaderText
+            onFetchReaderText = onFetchBrowserReaderText,
+            sideBrainEnabled = settings.geminiSideBrainEnabled,
+            onToggleSideBrainEnabled = onToggleSideBrainEnabled,
+            onSelectPane = onSelectBrowserPane,
+            onRunSideBrainMission = onRunSideBrainMission,
+            onAnalyzePageWithSideBrain = onAnalyzeBrowserPageWithSideBrain,
+            onStopSideBrain = onStopSideBrain,
+            onSendSideBrainToChat = onSendSideBrainToChat
         )
     }
 
@@ -726,7 +739,14 @@ fun AgentChatScreen(
         LiveHtmlPreviewSheet(
             htmlContent = previewHtmlCode!!,
             onDismiss = { previewHtmlCode = null },
-            onCopiedHtml = { onShowToast("HTML copied") }
+            onCopiedHtml = { onShowToast("HTML copied") },
+            onAutoFixError = { jsError ->
+                previewHtmlCode = null
+                onQuickPrompt(
+                    "Fix this JavaScript runtime error in the HTML app above: $jsError. Output ONLY the complete fixed single-file ```html code.",
+                    OxyToolMode.AUTO
+                )
+            }
         )
     }
 
@@ -1050,8 +1070,7 @@ private fun ChatGptZeroState(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 24.dp)
-            .padding(bottom = 128.dp),
+            .padding(horizontal = 24.dp, vertical = 16.dp),
         contentAlignment = Alignment.Center
     ) {
         Column(
@@ -1063,13 +1082,21 @@ private fun ChatGptZeroState(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // Authentic Gemini-inspired clean sparkle emblem (no blurry neon rings)
-                Icon(
-                    imageVector = Icons.Rounded.AutoAwesome,
-                    contentDescription = "OXY 4.1",
-                    tint = palette.geminiBlue,
-                    modifier = Modifier.size(30.dp)
-                )
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = palette.surface,
+                    border = BorderStroke(1.dp, palette.borderSubtle),
+                    modifier = Modifier.size(64.dp)
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.oxy_ai_logo),
+                        contentDescription = "Oxy AI",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(18.dp))
+                    )
+                }
                 Text(
                     text = "What can I help with?",
                     style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Medium),
@@ -1319,7 +1346,7 @@ private fun ChatGptAssistantRow(
                 }
                 IconButton(onClick = onToggleSpeak, modifier = Modifier.size(36.dp)) {
                     Icon(
-                        imageVector = if (isSpeaking) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                        imageVector = if (isSpeaking) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
                         contentDescription = if (isSpeaking) "Stop read aloud" else "Read aloud",
                         tint = if (isSpeaking) palette.accentCta else palette.textSecondary,
                         modifier = Modifier.size(18.dp)
@@ -1453,36 +1480,22 @@ private fun ChatGptStreamingRow(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Box(modifier = Modifier.weight(1f)) {
-                AgentTraceAccordion(steps = draft.traceSteps, isRunning = true)
-            }
-            if (draft.elapsedMs > 250L || draft.tokensPerSec > 0f) {
-                val statsText = buildString {
-                    if (draft.tokensPerSec > 0f) {
-                        append(String.format(Locale.US, "%.1f tok/s", draft.tokensPerSec))
-                        append(" • ")
-                    }
-                    append(String.format(Locale.US, "%.1fs", draft.elapsedMs / 1000f))
+        val statsText = if (draft.elapsedMs > 250L || draft.tokensPerSec > 0f) {
+            buildString {
+                if (draft.tokensPerSec > 0f) {
+                    append(String.format(Locale.US, "%.1f tok/s", draft.tokensPerSec))
+                    append(" • ")
                 }
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = palette.surface,
-                    border = BorderStroke(1.dp, palette.borderSubtle)
-                ) {
-                    Text(
-                        text = statsText,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = palette.textSecondary,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                    )
-                }
+                append(String.format(Locale.US, "%.1fs", draft.elapsedMs / 1000f))
             }
+        } else {
+            null
         }
+        AgentTraceAccordion(
+            steps = draft.traceSteps,
+            isRunning = true,
+            liveStatsBadge = statsText
+        )
 
         if (draft.isBrowsingWeb || !draft.browsingStatus.isNullOrBlank() || draft.browsedPages.isNotEmpty()) {
             LiveAiBrowsingCard(
@@ -1500,7 +1513,8 @@ private fun ChatGptStreamingRow(
                 markdown = draft.partialText,
                 onCopyCode = onCopyCode,
                 onShareCode = onShareCode,
-                onPreviewHtml = onPreviewHtml
+                onPreviewHtml = onPreviewHtml,
+                isStreaming = true
             )
         }
 
@@ -1538,13 +1552,7 @@ private fun ChatGptFloatingComposer(
         composerState.attachedDocument != null
     val isLiveActivity = isStreaming || isAiBrowsing || composerState.selectedToolMode == OxyToolMode.DEEP_RESEARCH
 
-    val capsuleShape = RoundedCornerShape(28.dp)
-    val activeRimBrush = Brush.horizontalGradient(
-        colors = listOf(
-            palette.geminiBlue.copy(alpha = 0.72f),
-            palette.geminiViolet.copy(alpha = 0.62f)
-        )
-    )
+    val capsuleShape = RoundedCornerShape(22.dp)
 
     Box(
         modifier = Modifier
@@ -1552,47 +1560,20 @@ private fun ChatGptFloatingComposer(
             .navigationBarsPadding()
             .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
-        // Refined smoked frosted glass capsule (ChatGPT + Gemini Android proportions, crisp specular hairline, zero neon slop)
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(capsuleShape)
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(
-                            palette.glassFillElevated,
-                            palette.glassFill
-                        )
-                    )
-                )
-                .drawWithContent {
-                    drawContent()
-                    // Subtle glass specular top edge
-                    drawLine(
-                        brush = Brush.horizontalGradient(
-                            colors = listOf(
-                                Color.Transparent,
-                                palette.glassSpecularTop,
-                                Color.Transparent
-                            )
-                        ),
-                        start = Offset(28.dp.toPx(), 0.75.dp.toPx()),
-                        end = Offset(size.width - 28.dp.toPx(), 0.75.dp.toPx()),
-                        strokeWidth = 1.dp.toPx()
-                    )
-                }
-                .then(
-                    if (isLiveActivity) {
-                        Modifier.border(width = 1.dp, brush = activeRimBrush, shape = capsuleShape)
-                    } else {
-                        Modifier.border(width = 1.dp, color = palette.glassBorder, shape = capsuleShape)
-                    }
-                )
+        Surface(
+            shape = capsuleShape,
+            color = palette.composerBg,
+            shadowElevation = if (palette.isLight) 2.dp else 0.dp,
+            border = BorderStroke(
+                width = 1.dp,
+                color = if (isLiveActivity) palette.green.copy(alpha = 0.55f) else palette.border
+            ),
+            modifier = Modifier.fillMaxWidth()
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 AnimatedVisibility(
@@ -1707,32 +1688,18 @@ private fun ChatGptFloatingComposer(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    // Edge-faded scrollable pill strip prevents any harsh half-clipped pill edge beside the mic button
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-                            .drawWithContent {
-                                drawContent()
-                                drawRect(
-                                    brush = Brush.horizontalGradient(
-                                        0.0f to Color.Black,
-                                        0.84f to Color.Black,
-                                        1.0f to Color.Transparent
-                                    ),
-                                    blendMode = BlendMode.DstIn
-                                )
-                            }
                             .horizontalScroll(rememberScrollState())
-                            .padding(end = 18.dp)
                     ) {
                         Surface(
                             shape = CircleShape,
                             color = palette.surfaceHigh,
                             modifier = Modifier
-                                .size(36.dp)
+                                .size(34.dp)
                                 .clickable(onClick = onOpenAttachSheet)
                                 .testTag("composer_plus_button")
                         ) {
@@ -1741,7 +1708,7 @@ private fun ChatGptFloatingComposer(
                                     imageVector = Icons.Rounded.Add,
                                     contentDescription = "Attachments and tools",
                                     tint = palette.textPrimary,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(19.dp)
                                 )
                             }
                         }
@@ -1754,25 +1721,25 @@ private fun ChatGptFloatingComposer(
 
                         if (customToolMode) {
                             Surface(
-                                shape = CircleShape,
+                                shape = RoundedCornerShape(18.dp),
                                 color = palette.geminiSurface,
-                                border = BorderStroke(1.dp, palette.geminiBlue.copy(alpha = 0.45f)),
+                                border = BorderStroke(1.dp, palette.blue.copy(alpha = 0.45f)),
                                 modifier = Modifier.clickable(onClick = onResetToolMode)
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
                                 ) {
                                     Text(
                                         text = composerState.selectedToolMode.label,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = palette.geminiBlue
+                                        color = palette.blue
                                     )
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Icon(
                                         imageVector = Icons.Rounded.Close,
                                         contentDescription = "Clear tool mode",
-                                        tint = palette.geminiBlue,
+                                        tint = palette.blue,
                                         modifier = Modifier.size(13.dp)
                                     )
                                 }
@@ -1780,11 +1747,11 @@ private fun ChatGptFloatingComposer(
                         }
 
                         Surface(
-                            shape = CircleShape,
-                            color = if (searchActive) palette.geminiSurface else Color.Transparent,
+                            shape = RoundedCornerShape(18.dp),
+                            color = if (searchActive) palette.geminiSurface else palette.surfaceHigh.copy(alpha = 0.55f),
                             border = BorderStroke(
                                 1.dp,
-                                if (searchActive) palette.geminiBlue.copy(alpha = 0.50f) else palette.borderSubtle
+                                if (searchActive) palette.blue.copy(alpha = 0.50f) else palette.borderSubtle
                             ),
                             modifier = Modifier
                                 .clickable(onClick = onToggleWebSearch)
@@ -1792,29 +1759,29 @@ private fun ChatGptFloatingComposer(
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Language,
                                     contentDescription = "Toggle web search",
-                                    tint = if (searchActive) palette.geminiBlue else palette.textSecondary,
-                                    modifier = Modifier.size(15.dp)
+                                    tint = if (searchActive) palette.blue else palette.textSecondary,
+                                    modifier = Modifier.size(14.dp)
                                 )
-                                Spacer(modifier = Modifier.width(5.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
                                 Text(
                                     text = "Search",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (searchActive) palette.geminiBlue else palette.textSecondary
+                                    color = if (searchActive) palette.blue else palette.textPrimary
                                 )
                             }
                         }
 
                         Surface(
-                            shape = CircleShape,
-                            color = if (researchActive) palette.geminiSurface else Color.Transparent,
+                            shape = RoundedCornerShape(18.dp),
+                            color = if (researchActive) palette.geminiSurface else palette.surfaceHigh.copy(alpha = 0.55f),
                             border = BorderStroke(
                                 1.dp,
-                                if (researchActive) palette.geminiBlue.copy(alpha = 0.55f) else palette.borderSubtle
+                                if (researchActive) palette.blue.copy(alpha = 0.55f) else palette.borderSubtle
                             ),
                             modifier = Modifier
                                 .clickable(onClick = onToggleDeepResearch)
@@ -1822,60 +1789,30 @@ private fun ChatGptFloatingComposer(
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.TravelExplore,
                                     contentDescription = "Toggle Deep Research",
-                                    tint = if (researchActive) palette.geminiBlue else palette.textSecondary,
-                                    modifier = Modifier.size(15.dp)
+                                    tint = if (researchActive) palette.blue else palette.textSecondary,
+                                    modifier = Modifier.size(14.dp)
                                 )
-                                Spacer(modifier = Modifier.width(5.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
                                 Text(
                                     text = "Research",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (researchActive) palette.geminiBlue else palette.textSecondary
-                                )
-                            }
-                        }
-
-                        Surface(
-                            shape = CircleShape,
-                            color = if (isAiBrowsing) palette.geminiSurface else Color.Transparent,
-                            border = BorderStroke(
-                                1.dp,
-                                if (isAiBrowsing) palette.geminiBlue.copy(alpha = 0.50f) else palette.borderSubtle
-                            ),
-                            modifier = Modifier
-                                .clickable(onClick = onOpenBrowser)
-                                .testTag("composer_browser_button")
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Public,
-                                    contentDescription = "Open AI Browser",
-                                    tint = if (isAiBrowsing) palette.geminiBlue else palette.textSecondary,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Spacer(modifier = Modifier.width(5.dp))
-                                Text(
-                                    text = "Browser",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (isAiBrowsing) palette.geminiBlue else palette.textSecondary
+                                    color = if (researchActive) palette.blue else palette.textPrimary
                                 )
                             }
                         }
 
                         val deepThinkActive = composerState.deepThinkEnabled
                         Surface(
-                            shape = CircleShape,
-                            color = if (deepThinkActive) palette.greenSoft else Color.Transparent,
+                            shape = RoundedCornerShape(18.dp),
+                            color = if (deepThinkActive) palette.greenSoft else palette.surfaceHigh.copy(alpha = 0.55f),
                             border = BorderStroke(
                                 1.dp,
-                                if (deepThinkActive) palette.green.copy(alpha = 0.50f) else palette.borderSubtle
+                                if (deepThinkActive) palette.green.copy(alpha = 0.55f) else palette.borderSubtle
                             ),
                             modifier = Modifier
                                 .clickable(onClick = onToggleDeepThink)
@@ -1883,19 +1820,19 @@ private fun ChatGptFloatingComposer(
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Psychology,
                                     contentDescription = "Toggle Deep Think",
                                     tint = if (deepThinkActive) palette.green else palette.textSecondary,
-                                    modifier = Modifier.size(15.dp)
+                                    modifier = Modifier.size(14.dp)
                                 )
-                                Spacer(modifier = Modifier.width(5.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = "Deep Think",
+                                    text = "Think",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (deepThinkActive) palette.green else palette.textSecondary
+                                    color = if (deepThinkActive) palette.green else palette.textPrimary
                                 )
                             }
                         }

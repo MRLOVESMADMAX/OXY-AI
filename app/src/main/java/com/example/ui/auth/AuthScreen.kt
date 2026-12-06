@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.util.Log
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -47,8 +48,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -236,18 +240,19 @@ fun AuthScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Surface(
-                    shape = CircleShape,
-                    color = palette.accentCta,
-                    modifier = Modifier.size(60.dp)
+                    shape = RoundedCornerShape(22.dp),
+                    color = palette.surface,
+                    border = BorderStroke(1.dp, palette.border),
+                    modifier = Modifier.size(84.dp)
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Rounded.AutoAwesome,
-                            contentDescription = "OXY 4.1",
-                            tint = palette.onAccentCta,
-                            modifier = Modifier.size(30.dp)
-                        )
-                    }
+                    Image(
+                        painter = painterResource(id = R.drawable.oxy_ai_logo),
+                        contentDescription = "Oxy AI Logo",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(22.dp))
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(4.dp))

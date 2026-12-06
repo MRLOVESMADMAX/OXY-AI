@@ -273,7 +273,23 @@ class OxyFirestoreRepository(
                 .collection("messages")
                 .document(messageId)
             docPath = docRef.path
-            docRef.update(mapOf("content" to clean)).await()
+            val snapshot = docRef.get().await()
+            @Suppress("UNCHECKED_CAST")
+            val rawBranches = snapshot.get("branches") as? List<Map<String, Any?>>
+            if (!rawBranches.isNullOrEmpty()) {
+                val activeIdx = ((snapshot.getLong("activeBranchIndex") ?: 0L).toInt())
+                    .coerceIn(0, rawBranches.lastIndex)
+                val updatedBranches = rawBranches.mapIndexed { idx, branchMap ->
+                    if (idx == activeIdx) {
+                        branchMap.toMutableMap().apply { put("content", clean) }
+                    } else {
+                        branchMap
+                    }
+                }
+                docRef.update(mapOf("content" to clean, "branches" to updatedBranches)).await()
+            } else {
+                docRef.update(mapOf("content" to clean)).await()
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e

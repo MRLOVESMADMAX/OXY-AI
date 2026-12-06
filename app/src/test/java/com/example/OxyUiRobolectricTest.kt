@@ -91,6 +91,8 @@ class OxyUiRobolectricTest {
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithText("Choose AI Model").assertIsDisplayed()
         composeTestRule.onNodeWithText("Offline Catalog (.task & .litertlm)").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("picker_download_gemma4_e2b_litertlm").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("picker_download_deepseek_r1_1_5b_task").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("picker_download_gemma3_1b_int4_task").performScrollTo().performClick()
         composeTestRule.waitForIdle()
         assertEquals("gemma3_1b_int4_task", requestedSpec?.id)

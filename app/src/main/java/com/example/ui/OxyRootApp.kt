@@ -32,14 +32,19 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.TravelExplore
@@ -48,6 +53,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -67,6 +73,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
@@ -101,26 +108,35 @@ import com.example.agent.OxyAiEngine
 import com.example.agent.OxyLocalModelManager
 import com.example.agent.OxyMediaCache
 import com.example.agent.OxyOnDeviceRunner
+import com.example.agent.OxyProjectWorkspaceManager
 import com.example.agent.OxyTtsController
+import com.example.core.OxyBackgroundTaskRuntime
 import com.example.core.OxyNetworkMonitor
 import com.example.data.OxyFirestoreRepository
 import com.example.data.OxyLocalGuestRepository
 import com.example.data.OxySettingsRepository
 import com.example.data.model.Conversation
+import com.example.data.model.OxyToolMode
 import com.example.ui.auth.signOutUser
+import com.example.ui.components.LiveHtmlPreviewSheet
+import com.example.ui.components.ProjectWorkspaceSheet
+import com.example.ui.components.SidebarTokenUsageCard
 import com.example.ui.components.rememberGeminiGlowBrush
 import com.example.ui.screens.AgentChatScreen
 import com.example.ui.screens.AgentStudioScreen
 import com.example.ui.screens.EngineSettingsScreen
 import com.example.ui.screens.ModelPickerScreen
+import com.example.ui.screens.OxyApiHubScreen
+import com.example.ui.screens.OxyDeviceApprovalDialog
 import com.example.ui.theme.OxyPalette
 import com.example.ui.theme.OxyTheme
+import com.example.viewmodel.ActiveTaskConflictTrigger
 import com.example.viewmodel.DataLoadState
 import com.example.viewmodel.OxyAgentViewModel
 import kotlinx.coroutines.launch
 
 private enum class OxyDestination {
-    MODEL_PICKER, CHAT, STUDIO, SETTINGS
+    MODEL_PICKER, CHAT, STUDIO, SETTINGS, API_HUB
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -139,17 +155,12 @@ fun OxyRootApp(
     val appContext = remember(context) { context.applicationContext }
     val scope = rememberCoroutineScope()
 
-    val localModelManager = remember(appContext) { OxyLocalModelManager(appContext) }
     val mediaCache = remember(appContext) { OxyMediaCache(appContext) }
-    val networkMonitor = remember(appContext) { OxyNetworkMonitor(appContext) }
-    val onDeviceRunner = remember(appContext) { OxyOnDeviceRunner(appContext) }
     val ttsController = remember(appContext) { OxyTtsController(appContext) }
 
-    DisposableEffect(ttsController, networkMonitor, onDeviceRunner) {
+    DisposableEffect(ttsController) {
         onDispose {
             ttsController.shutdown()
-            networkMonitor.unregister()
-            onDeviceRunner.shutdown()
         }
     }
 
@@ -162,13 +173,19 @@ fun OxyRootApp(
                 } else {
                     OxyFirestoreRepository(appContext)
                 }
+                val localModelManager = OxyBackgroundTaskRuntime.getOrCreateModelManager(appContext)
+                val networkMonitor = OxyNetworkMonitor(appContext)
+                val onDeviceRunner = OxyBackgroundTaskRuntime.getOrCreateRunner(appContext)
+                val projectWorkspaceManager = OxyBackgroundTaskRuntime.getOrCreateProjectManager(appContext)
                 OxyAgentViewModel(
                     firestoreRepository = repo,
                     settingsRepository = settingsRepository,
                     aiEngine = OxyAiEngine(onDeviceRunner = onDeviceRunner),
                     localModelManager = localModelManager,
                     mediaCache = mediaCache,
-                    networkMonitor = networkMonitor
+                    networkMonitor = networkMonitor,
+                    projectWorkspaceManager = projectWorkspaceManager,
+                    appContext = appContext
                 )
             }
         }
@@ -179,17 +196,25 @@ fun OxyRootApp(
     val snackbarHostState = remember { SnackbarHostState() }
 
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val tokenUsage by viewModel.tokenUsage.collectAsStateWithLifecycle()
     val hasReadyOfflineModel by viewModel.hasReadyOfflineModel.collectAsStateWithLifecycle()
+    val settingsLoaded by viewModel.settingsLoaded.collectAsStateWithLifecycle()
 
-    val shouldShowPickerFirst = remember(settings.hasCompletedInitialModelPicker, hasReadyOfflineModel, settings.onDeviceModelPath) {
-        !settings.hasCompletedInitialModelPicker && !hasReadyOfflineModel && settings.onDeviceModelPath.isBlank()
-    }
+    var destination by rememberSaveable { mutableStateOf(OxyDestination.CHAT) }
+    var hasAppliedInitialDestination by rememberSaveable { mutableStateOf(false) }
+    var hasVisitedChat by rememberSaveable { mutableStateOf(true) }
 
-    var destination by rememberSaveable(shouldShowPickerFirst) {
-        mutableStateOf(if (shouldShowPickerFirst) OxyDestination.MODEL_PICKER else OxyDestination.CHAT)
-    }
-    var hasVisitedChat by rememberSaveable(shouldShowPickerFirst) {
-        mutableStateOf(!shouldShowPickerFirst)
+    LaunchedEffect(settingsLoaded, settings.hasCompletedInitialModelPicker, hasReadyOfflineModel, settings.onDeviceModelPath) {
+        if (settingsLoaded && !hasAppliedInitialDestination) {
+            hasAppliedInitialDestination = true
+            val shouldOpenPicker = !settings.hasCompletedInitialModelPicker &&
+                !hasReadyOfflineModel &&
+                settings.onDeviceModelPath.isBlank()
+            if (shouldOpenPicker) {
+                hasVisitedChat = false
+                destination = OxyDestination.MODEL_PICKER
+            }
+        }
     }
     var historySearch by remember { mutableStateOf("") }
     var renamingConv by remember { mutableStateOf<Conversation?>(null) }
@@ -216,6 +241,24 @@ fun OxyRootApp(
     val activeCanvas by viewModel.activeCanvas.collectAsStateWithLifecycle()
     val researchBrowserState by viewModel.researchBrowserState.collectAsStateWithLifecycle()
     val pendingLocationRequest by viewModel.pendingLocationRequest.collectAsStateWithLifecycle()
+    val activeTaskPopup by viewModel.activeTaskPopup.collectAsStateWithLifecycle()
+    val backgroundActiveTask by viewModel.backgroundActiveTask.collectAsStateWithLifecycle()
+    val projects by viewModel.projects.collectAsStateWithLifecycle()
+    val activeProject by viewModel.activeProject.collectAsStateWithLifecycle()
+    val focusedProjectFilePath by viewModel.focusedProjectFilePath.collectAsStateWithLifecycle()
+    val isProjectWorkspaceOpen by viewModel.isProjectWorkspaceOpen.collectAsStateWithLifecycle()
+    val lastProjectSaveUndo by viewModel.lastProjectSaveUndo.collectAsStateWithLifecycle()
+    val projectPreviewHtml by viewModel.projectPreviewHtml.collectAsStateWithLifecycle()
+    val apiServerState by viewModel.apiServerState.collectAsStateWithLifecycle()
+    val remotePairState by viewModel.remotePairState.collectAsStateWithLifecycle()
+    val remotePingResult by viewModel.remotePingResult.collectAsStateWithLifecycle()
+    val isPingingRemote by viewModel.isPingingRemote.collectAsStateWithLifecycle()
+    val remoteHostModels by viewModel.remoteHostModels.collectAsStateWithLifecycle()
+    val isSwitchingRemoteModel by viewModel.isSwitchingRemoteModel.collectAsStateWithLifecycle()
+    val hasLocalOfflineModel = remember(settings.onDeviceModelPath, installedLocalModels) {
+        settings.onDeviceModelPath.isNotBlank() &&
+            installedLocalModels.any { it.absolutePath == settings.onDeviceModelPath }
+    }
 
     LaunchedEffect(viewModel) {
         viewModel.snackbarEvents.collect { msg ->
@@ -325,6 +368,7 @@ fun OxyRootApp(
                 userDisplayName = userDisplayName,
                 installedModelCount = installedLocalModels.size,
                 storageStats = storageStats,
+                tokenUsage = tokenUsage,
                 onBack = { destination = OxyDestination.CHAT },
                 onOpenModelPicker = { destination = OxyDestination.MODEL_PICKER },
                 onUpdateTtsRate = { viewModel.updateTtsSpeechRate(it) },
@@ -338,11 +382,43 @@ fun OxyRootApp(
                 onUpdateContextLength = { viewModel.updateContextLength(it) },
                 onUpdateTemperature = { viewModel.updateTemperature(it) },
                 onUpdateMaxTokens = { viewModel.updateMaxTokens(it) },
+                onToggleTurboSpeedMode = { viewModel.updateTurboSpeedMode(it) },
+                onSelectWebUiTheme = { viewModel.updatePreferredWebUiThemeId(it) },
+                onResetTokenUsage = { viewModel.resetTokenUsage() },
                 onExportWorkspaceBackupJson = { viewModel.exportWorkspaceBackupJson() },
                 onImportWorkspaceBackupJson = { viewModel.importWorkspaceBackupJson(it) },
                 onClearImageCache = { viewModel.clearImageCache() },
                 onClearAllLocalModels = { viewModel.clearAllLocalModels() },
                 onClearAllConversations = { viewModel.clearAllConversations() },
+                onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
+            )
+        }
+
+        OxyDestination.API_HUB -> {
+            OxyApiHubScreen(
+                settings = settings,
+                serverState = apiServerState,
+                remotePairState = remotePairState,
+                remotePingResult = remotePingResult,
+                isPingingRemote = isPingingRemote,
+                remoteHostModels = remoteHostModels,
+                isSwitchingRemoteModel = isSwitchingRemoteModel,
+                hasLocalOfflineModel = hasLocalOfflineModel,
+                onBack = { destination = OxyDestination.CHAT },
+                onRefreshNetwork = { viewModel.refreshApiServerNetworkInfo() },
+                onOpenModelPicker = { destination = OxyDestination.MODEL_PICKER },
+                onToggleServer = { viewModel.toggleApiServer() },
+                onRegenerateKey = { viewModel.regenerateApiServerKey() },
+                onUpdatePort = { viewModel.updateApiServerPort(it) },
+                onToggleRequireApproval = { viewModel.updateApiRequireApproval(it) },
+                onRevokeDevice = { viewModel.revokePairedDevice(it) },
+                onClearLogs = { viewModel.clearApiServerLogs() },
+                onPairRemote = { urlOrCode, key -> viewModel.pairWithRemoteServer(urlOrCode, key) },
+                onToggleRemoteEnabled = { viewModel.setRemoteApiEnabled(it) },
+                onDisconnectRemote = { viewModel.disconnectRemoteServer() },
+                onPingRemote = { viewModel.pingRemoteServer() },
+                onRefreshRemoteModels = { viewModel.refreshRemoteModels() },
+                onSelectRemoteModel = { viewModel.selectRemoteHostModel(it) },
                 onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
             )
         }
@@ -419,14 +495,43 @@ fun OxyRootApp(
                             )
 
                             SidebarNavRow(
+                                icon = Icons.Rounded.FolderOpen,
+                                label = if (projects.isEmpty()) "Project Workspace" else "Project Workspace (${projects.size})",
+                                palette = palette,
+                                onClick = {
+                                    scope.launch { drawerState.close() }
+                                    viewModel.openProjectWorkspace()
+                                },
+                                tag = "drawer_projects_button"
+                            )
+
+                            SidebarNavRow(
                                 icon = Icons.Rounded.TravelExplore,
                                 label = "AI Research Browser",
+                                badgeText = if (researchBrowserState.isAiBrowsing) "Live" else null,
                                 palette = palette,
                                 onClick = {
                                     scope.launch { drawerState.close() }
                                     viewModel.openResearchBrowser()
                                 },
                                 tag = "drawer_browser_button"
+                            )
+
+                            SidebarNavRow(
+                                icon = Icons.Rounded.AutoAwesome,
+                                label = "Gemini Side Brain",
+                                badgeText = when {
+                                    researchBrowserState.sideBrain.isRunning -> "Active"
+                                    researchBrowserState.sideBrain.hasUnreadResult -> "Ready"
+                                    settings.geminiSideBrainEnabled -> "On"
+                                    else -> "Off"
+                                },
+                                palette = palette,
+                                onClick = {
+                                    scope.launch { drawerState.close() }
+                                    viewModel.openGeminiSideBrain()
+                                },
+                                tag = "drawer_side_brain_button"
                             )
 
                             SidebarNavRow(
@@ -449,6 +554,22 @@ fun OxyRootApp(
                                     destination = OxyDestination.STUDIO
                                 },
                                 tag = "drawer_studio_button"
+                            )
+
+                            SidebarNavRow(
+                                icon = Icons.Rounded.Dns,
+                                label = "OXY API Server",
+                                badgeText = when {
+                                    apiServerState.isRunning -> "Live"
+                                    settings.isRemoteServerConfigured -> "Synced"
+                                    else -> null
+                                },
+                                palette = palette,
+                                onClick = {
+                                    scope.launch { drawerState.close() }
+                                    destination = OxyDestination.API_HUB
+                                },
+                                tag = "drawer_api_hub_button"
                             )
 
                             SidebarNavRow(
@@ -565,6 +686,16 @@ fun OxyRootApp(
                                 }
                             }
 
+                            SidebarTokenUsageCard(
+                                usage = tokenUsage,
+                                palette = palette,
+                                onClick = {
+                                    scope.launch { drawerState.close() }
+                                    destination = OxyDestination.SETTINGS
+                                },
+                                modifier = Modifier.padding(vertical = 4.dp)
+                            )
+
                             HorizontalDivider(color = palette.borderSubtle)
 
                             val initial = accountTitle.firstOrNull()?.uppercaseChar()?.toString() ?: "O"
@@ -624,8 +755,8 @@ fun OxyRootApp(
                     snackbarHost = { SnackbarHost(snackbarHostState) },
                     topBar = {
                         Column(modifier = Modifier.background(palette.bg)) {
-                            CenterAlignedTopAppBar(
-                                colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
+                            TopAppBar(
+                                colors = TopAppBarDefaults.topAppBarColors(
                                     containerColor = palette.bg
                                 ),
                                 navigationIcon = {
@@ -641,74 +772,92 @@ fun OxyRootApp(
                                     }
                                 },
                                 title = {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
+                                    Surface(
+                                        shape = RoundedCornerShape(18.dp),
+                                        color = palette.surface,
+                                        border = BorderStroke(1.dp, palette.borderSubtle),
                                         modifier = Modifier
-                                            .clip(RoundedCornerShape(14.dp))
                                             .clickable { showModelSwitcherSheet = true }
-                                            .padding(horizontal = 10.dp, vertical = 6.dp)
                                             .testTag("engine_badge_button")
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(7.dp)
-                                                .clip(CircleShape)
-                                                .background(
-                                                    when {
-                                                        researchBrowserState.isAiBrowsing -> palette.geminiBlue
-                                                        hasReadyOfflineModel -> palette.green
-                                                        else -> palette.amber
-                                                    }
-                                                )
-                                        )
-                                        Spacer(modifier = Modifier.width(7.dp))
-                                        Text(
-                                            text = if (hasReadyOfflineModel) settings.activeModelDisplayName else "OXY 4.1",
-                                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
-                                            color = palette.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Spacer(modifier = Modifier.width(2.dp))
-                                        Icon(
-                                            imageVector = Icons.Rounded.KeyboardArrowDown,
-                                            contentDescription = "Switch offline model or persona",
-                                            tint = palette.textSecondary,
-                                            modifier = Modifier.size(18.dp)
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(7.dp)
+                                                    .clip(CircleShape)
+                                                    .background(
+                                                        when {
+                                                            researchBrowserState.isAiBrowsing -> palette.blue
+                                                            hasReadyOfflineModel -> palette.green
+                                                            else -> palette.amber
+                                                        }
+                                                    )
+                                            )
+                                            Spacer(modifier = Modifier.width(7.dp))
+                                            Text(
+                                                text = if (hasReadyOfflineModel) settings.activeModelDisplayName else "OXY AI",
+                                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = palette.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Spacer(modifier = Modifier.width(2.dp))
+                                            Icon(
+                                                imageVector = Icons.Rounded.KeyboardArrowDown,
+                                                contentDescription = "Switch offline model or persona",
+                                                tint = palette.textSecondary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
                                     }
                                 },
                                 actions = {
                                     IconButton(
-                                        onClick = { viewModel.openResearchBrowser() },
-                                        modifier = Modifier.testTag("top_browser_button")
+                                        onClick = { viewModel.openProjectWorkspace() },
+                                        modifier = Modifier.testTag("top_projects_button")
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Rounded.TravelExplore,
-                                            contentDescription = "Open AI Research Browser",
-                                            tint = if (researchBrowserState.isAiBrowsing) palette.geminiBlue else palette.textSecondary,
+                                            imageVector = if (activeProject != null) Icons.Rounded.FolderOpen else Icons.Rounded.Folder,
+                                            contentDescription = "Open Project Workspace",
+                                            tint = if (activeProject != null) palette.green else palette.textSecondary,
                                             modifier = Modifier.size(21.dp)
                                         )
                                     }
 
-                                    if (selectedConversationId != null) {
-                                        IconButton(
-                                            onClick = {
-                                                val md = viewModel.buildExportMarkdown()
-                                                val intent = Intent(Intent.ACTION_SEND).apply {
-                                                    type = "text/plain"
-                                                    putExtra(Intent.EXTRA_SUBJECT, "OXY 4.1 Chat Export")
-                                                    putExtra(Intent.EXTRA_TEXT, md)
-                                                }
-                                                context.startActivity(Intent.createChooser(intent, "Export chat"))
+                                    IconButton(
+                                        onClick = {
+                                            if (researchBrowserState.sideBrain.isRunning || researchBrowserState.sideBrain.hasUnreadResult) {
+                                                viewModel.openGeminiSideBrain()
+                                            } else {
+                                                viewModel.openResearchBrowser()
                                             }
-                                        ) {
+                                        },
+                                        modifier = Modifier.testTag("top_browser_button")
+                                    ) {
+                                        Box {
                                             Icon(
-                                                imageVector = Icons.Rounded.IosShare,
-                                                contentDescription = "Export chat",
-                                                tint = palette.textSecondary,
-                                                modifier = Modifier.size(20.dp)
+                                                imageVector = Icons.Rounded.TravelExplore,
+                                                contentDescription = "Open AI Research Browser & Gemini Side Brain",
+                                                tint = when {
+                                                    researchBrowserState.sideBrain.isRunning -> palette.geminiCyan
+                                                    researchBrowserState.isAiBrowsing -> palette.blue
+                                                    researchBrowserState.sideBrain.hasUnreadResult -> palette.geminiCyan
+                                                    else -> palette.textSecondary
+                                                },
+                                                modifier = Modifier.size(21.dp)
                                             )
+                                            if (researchBrowserState.sideBrain.isRunning || researchBrowserState.sideBrain.hasUnreadResult) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .size(7.dp)
+                                                        .clip(CircleShape)
+                                                        .background(palette.geminiCyan)
+                                                )
+                                            }
                                         }
                                     }
 
@@ -724,6 +873,186 @@ fun OxyRootApp(
                                     }
                                 }
                             )
+                            HorizontalDivider(color = palette.borderSubtle, thickness = 0.75.dp)
+
+                            AnimatedVisibility(visible = activeProject != null) {
+                                val proj = activeProject
+                                if (proj != null) {
+                                    Surface(
+                                        color = palette.surface,
+                                        border = BorderStroke(0.5.dp, palette.borderSubtle),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { viewModel.openProjectWorkspace(proj.id) }
+                                            .testTag("active_project_banner")
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.FolderOpen,
+                                                contentDescription = null,
+                                                tint = palette.geminiCyan,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Text(
+                                                text = buildString {
+                                                    append(proj.name)
+                                                    append(" • ${proj.files.size} file")
+                                                    if (proj.files.size != 1) append("s")
+                                                    if (!focusedProjectFilePath.isNullOrBlank()) {
+                                                        append(" • $focusedProjectFilePath")
+                                                    }
+                                                },
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                                color = palette.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            if (proj.hasWebPreview) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    color = palette.green.copy(alpha = 0.16f),
+                                                    modifier = Modifier
+                                                        .clickable { viewModel.openProjectLivePreview(proj.id) }
+                                                        .testTag("banner_preview_project_button")
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.PlayArrow,
+                                                            contentDescription = "Preview project",
+                                                            tint = palette.green,
+                                                            modifier = Modifier.size(13.dp)
+                                                        )
+                                                        Spacer(modifier = Modifier.width(2.dp))
+                                                        Text(
+                                                            text = "Run",
+                                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                            color = palette.green
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            IconButton(
+                                                onClick = { viewModel.selectActiveProject(null) },
+                                                modifier = Modifier.size(28.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Close,
+                                                    contentDescription = "Detach project folder",
+                                                    tint = palette.textTertiary,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            AnimatedVisibility(visible = backgroundActiveTask != null) {
+                                val bgTask = backgroundActiveTask
+                                if (bgTask != null) {
+                                    Surface(
+                                        color = palette.geminiCyan.copy(alpha = 0.14f),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { viewModel.selectConversation(bgTask.runningConversationId) }
+                                            .testTag("background_task_banner")
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                        ) {
+                                            CircularProgressIndicator(
+                                                color = palette.geminiCyan,
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Text(
+                                                text = "Old task still working: ${bgTask.runningConversationTitle}",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                                color = palette.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Text(
+                                                text = "Open",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = palette.geminiCyan
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            AnimatedVisibility(
+                                visible = researchBrowserState.sideBrain.isRunning || researchBrowserState.sideBrain.hasUnreadResult
+                            ) {
+                                val sb = researchBrowserState.sideBrain
+                                Surface(
+                                    color = palette.geminiSurface,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { viewModel.openGeminiSideBrain() }
+                                        .testTag("side_brain_background_banner")
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                    ) {
+                                        if (sb.isRunning) {
+                                            CircularProgressIndicator(
+                                                color = palette.geminiCyan,
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Rounded.AutoAwesome,
+                                                contentDescription = null,
+                                                tint = palette.geminiCyan,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = if (sb.isRunning) {
+                                                "Gemini Side Brain (Background): ${sb.statusText}"
+                                            } else {
+                                                "Gemini Side Brain ready • ${sb.activeGoal.take(36)}"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                            color = palette.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (!sb.isRunning && sb.displayOutput.isNotBlank()) {
+                                            Text(
+                                                text = "Use",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                color = palette.green,
+                                                modifier = Modifier
+                                                    .clickable { viewModel.sendSideBrainOutputToChat() }
+                                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = "Open",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = palette.geminiCyan
+                                        )
+                                    }
+                                }
+                            }
 
                             AnimatedVisibility(visible = !isOnline) {
                                 Surface(
@@ -845,6 +1174,25 @@ fun OxyRootApp(
                         onFetchBrowserReaderText = { url ->
                             viewModel.fetchReadablePageForBrowser(url)
                         },
+                        onToggleSideBrainEnabled = { enabled ->
+                            viewModel.toggleGeminiSideBrain(enabled)
+                        },
+                        onSelectBrowserPane = { pane ->
+                            viewModel.selectResearchBrowserPane(pane)
+                        },
+                        onRunSideBrainMission = { goal, includePage, forceWeb, keepInBg ->
+                            viewModel.runGeminiSideBrainMission(
+                                goal = goal,
+                                includeCurrentPage = includePage,
+                                forceWebBrowse = forceWeb,
+                                keepInBackground = keepInBg
+                            )
+                        },
+                        onAnalyzeBrowserPageWithSideBrain = { url, title, domText ->
+                            viewModel.analyzeBrowserPageWithGeminiSideBrain(url, title, domText)
+                        },
+                        onStopSideBrain = { viewModel.stopGeminiSideBrain() },
+                        onSendSideBrainToChat = { viewModel.sendSideBrainOutputToChat() },
                         pendingLocationRequest = pendingLocationRequest,
                         onResolveLocationWithGps = {
                             viewModel.resolvePendingLocationWithGps(appContext)
@@ -1033,6 +1381,15 @@ fun OxyRootApp(
                     TextButton(
                         onClick = {
                             showModelSwitcherSheet = false
+                            destination = OxyDestination.API_HUB
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("OXY API", color = palette.textPrimary)
+                    }
+                    TextButton(
+                        onClick = {
+                            showModelSwitcherSheet = false
                             destination = OxyDestination.SETTINGS
                         },
                         modifier = Modifier.weight(1f)
@@ -1046,7 +1403,7 @@ fun OxyRootApp(
                         },
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text("Agent Studio", color = palette.textPrimary)
+                        Text("Studio", color = palette.textPrimary)
                     }
                 }
 
@@ -1088,6 +1445,162 @@ fun OxyRootApp(
             }
         )
     }
+
+    val activeTaskDialog = activeTaskPopup
+    if (activeTaskDialog != null) {
+        val isSendBlocked = activeTaskDialog.trigger == ActiveTaskConflictTrigger.SEND_IN_NEW_CHAT
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissActiveTaskPopup() },
+            containerColor = palette.composerBg,
+            shape = RoundedCornerShape(22.dp),
+            icon = {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(palette.geminiCyan.copy(alpha = 0.16f))
+                ) {
+                    CircularProgressIndicator(
+                        color = palette.geminiCyan,
+                        strokeWidth = 2.5.dp,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            },
+            title = {
+                Text(
+                    text = "Old task is still in work",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = palette.textPrimary
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = if (isSendBlocked) {
+                            "Your previous chat \"${activeTaskDialog.runningConversationTitle}\" is still generating a reply (${activeTaskDialog.engineLabel}). Stop the old task to send your new message now, or return to the old chat."
+                        } else {
+                            "Your previous chat \"${activeTaskDialog.runningConversationTitle}\" is still generating a reply (${activeTaskDialog.engineLabel}). Offline models run one task at a time."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textSecondary
+                    )
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp)
+                    ) {
+                        Button(
+                            onClick = { viewModel.returnToRunningTaskChat() },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = palette.accentCta,
+                                contentColor = palette.onAccentCta
+                            ),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("popup_return_old_chat_button")
+                        ) {
+                            Text("Go to Old Chat")
+                        }
+                        OutlinedButton(
+                            onClick = { viewModel.stopOldTaskAndContinue() },
+                            border = BorderStroke(1.dp, palette.red.copy(alpha = 0.55f)),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("popup_stop_old_task_button")
+                        ) {
+                            Text(
+                                text = if (isSendBlocked) "Stop Old Task & Send" else "Stop Old Task",
+                                color = palette.red
+                            )
+                        }
+                        TextButton(
+                            onClick = { viewModel.dismissActiveTaskPopup() },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("popup_keep_waiting_button")
+                        ) {
+                            Text(
+                                text = "Keep Running in Background",
+                                color = palette.textSecondary
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {},
+            modifier = Modifier.testTag("active_task_conflict_dialog")
+        )
+    }
+
+    if (isProjectWorkspaceOpen) {
+        ProjectWorkspaceSheet(
+            projects = projects,
+            activeProject = activeProject,
+            focusedFilePath = focusedProjectFilePath,
+            lastUndoSummary = lastProjectSaveUndo,
+            selectedUiThemeId = settings.preferredWebUiThemeId,
+            onDismiss = { viewModel.closeProjectWorkspace() },
+            onSelectProject = { viewModel.selectActiveProject(it) },
+            onCreateProject = { name, desc, tpl -> viewModel.createProjectFolder(name, desc, tpl) },
+            onRenameProject = { id, newName -> viewModel.renameProjectFolder(id, newName) },
+            onDeleteProject = { id -> viewModel.deleteProjectFolder(id) },
+            onSaveFile = { id, path, content -> viewModel.saveProjectFile(id, path, content) },
+            onDeleteFile = { id, path -> viewModel.deleteProjectFile(id, path) },
+            onUndoLastAiEdit = { viewModel.undoLastAiProjectEdit() },
+            onPreviewProject = { id -> viewModel.openProjectLivePreview(id) },
+            onExportProject = { id ->
+                val bundle = viewModel.exportProjectBundleText(id)
+                if (!bundle.isNullOrBlank()) {
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, "OXY Project Export")
+                        putExtra(Intent.EXTRA_TEXT, bundle)
+                    }
+                    context.startActivity(Intent.createChooser(intent, "Export Project Files"))
+                }
+            },
+            onFocusFileAndAskAi = { id, path, prefill, sendNow ->
+                viewModel.focusFileAndAskAi(id, path, prefill, sendNow)
+            },
+            onSelectUiTheme = { themeId -> viewModel.updatePreferredWebUiThemeId(themeId) },
+            onBuildWebIdea = { idea -> viewModel.buildWebIdeaRecipe(idea) }
+        )
+    }
+
+    val previewBundleHtml = projectPreviewHtml
+    if (previewBundleHtml != null) {
+        LiveHtmlPreviewSheet(
+            htmlContent = previewBundleHtml,
+            onDismiss = { viewModel.closeProjectLivePreview() },
+            onCopiedHtml = { scope.launch { snackbarHostState.showSnackbar("Bundled HTML copied") } },
+            onAutoFixError = { jsErr ->
+                viewModel.closeProjectLivePreview()
+                viewModel.sendQuickPrompt(
+                    "Fix this JavaScript error in our saved project files: $jsErr. Emit ONLY the fixed file(s) with ```lang file=\"path\".",
+                    OxyToolMode.AUTO
+                )
+            }
+        )
+    }
+
+    val pendingDeviceApproval = apiServerState.pendingRequest
+    if (pendingDeviceApproval != null) {
+        OxyDeviceApprovalDialog(
+            request = pendingDeviceApproval,
+            onAllow = { viewModel.approvePendingDevice(pendingDeviceApproval.requestId) },
+            onDeny = { viewModel.denyPendingDevice(pendingDeviceApproval.requestId) }
+        )
+    }
 }
 
 @Composable
@@ -1096,7 +1609,8 @@ private fun SidebarNavRow(
     label: String,
     palette: OxyPalette,
     onClick: () -> Unit,
-    tag: String
+    tag: String,
+    badgeText: String? = null
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -1117,7 +1631,21 @@ private fun SidebarNavRow(
         Text(
             text = label,
             style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-            color = palette.textPrimary
+            color = palette.textPrimary,
+            modifier = Modifier.weight(1f)
         )
+        if (!badgeText.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = palette.green.copy(alpha = 0.16f)
+            ) {
+                Text(
+                    text = badgeText,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = palette.green,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                )
+            }
+        }
     }
 }

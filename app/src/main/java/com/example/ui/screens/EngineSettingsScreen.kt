@@ -28,11 +28,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.automirrored.rounded.Logout
-import androidx.compose.material.icons.rounded.Login
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -45,6 +47,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -62,11 +66,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.credentials.CredentialManager
+import com.example.agent.OxyWebDevKnowledgeBase
 import com.example.core.OxyCrashGuard
 import com.example.data.model.OxyOpenSourceModelSpec
 import com.example.data.model.OxySettings
 import com.example.data.model.OxyThemeMode
+import com.example.data.model.OxyTokenUsageStats
 import com.example.ui.auth.onGoogleSignInClicked
+import com.example.ui.components.TokenUsageDashboardCard
 import com.example.ui.theme.OxyPalette
 import com.example.ui.theme.OxyTheme
 import com.example.viewmodel.StorageStats
@@ -85,6 +92,7 @@ fun EngineSettingsScreen(
     userDisplayName: String?,
     installedModelCount: Int = 0,
     storageStats: StorageStats = StorageStats(),
+    tokenUsage: OxyTokenUsageStats = OxyTokenUsageStats(),
     onBack: () -> Unit,
     onOpenModelPicker: () -> Unit = {},
     onUpdateTtsRate: (Float) -> Unit,
@@ -94,6 +102,9 @@ fun EngineSettingsScreen(
     onUpdateContextLength: (Int) -> Unit = {},
     onUpdateTemperature: (Float) -> Unit = {},
     onUpdateMaxTokens: (Int) -> Unit = {},
+    onToggleTurboSpeedMode: (Boolean) -> Unit = {},
+    onSelectWebUiTheme: (String) -> Unit = {},
+    onResetTokenUsage: () -> Unit = {},
     onExportWorkspaceBackupJson: suspend () -> Result<String> = { Result.success("{}") },
     onImportWorkspaceBackupJson: (String) -> Unit = {},
     onClearImageCache: () -> Unit = {},
@@ -318,6 +329,14 @@ fun EngineSettingsScreen(
                     }
                 }
 
+                SectionHeader("Usage & Token Counter", palette)
+
+                TokenUsageDashboardCard(
+                    usage = tokenUsage,
+                    palette = palette,
+                    onResetUsage = onResetTokenUsage
+                )
+
                 SectionHeader("Appearance", palette)
 
                 Surface(
@@ -369,6 +388,95 @@ fun EngineSettingsScreen(
                     onUpdateTemperature = onUpdateTemperature,
                     onUpdateMaxTokens = onUpdateMaxTokens
                 )
+
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = palette.composerBg,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Speed,
+                                    contentDescription = null,
+                                    tint = palette.green,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = "Turbo Speed Mode (15+ tok/s)",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = palette.textPrimary
+                                    )
+                                    Text(
+                                        text = "Uses lean 2K GPU KV cache + fast sampling for peak speed on Qwen3 1.7B Int4 / 0.6B.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.textSecondary
+                                    )
+                                }
+                            }
+                            Switch(
+                                checked = settings.turboSpeedMode,
+                                onCheckedChange = onToggleTurboSpeedMode,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = palette.onAccentCta,
+                                    checkedTrackColor = palette.green
+                                ),
+                                modifier = Modifier.testTag("settings_turbo_speed_switch")
+                            )
+                        }
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = palette.geminiBlue,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Default Web Dev UI Theme",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = palette.textPrimary
+                            )
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OxyWebDevKnowledgeBase.builtInThemes.forEach { theme ->
+                                val active = theme.id == settings.preferredWebUiThemeId
+                                Surface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = if (active) palette.accentCta else palette.surface,
+                                    border = BorderStroke(1.dp, if (active) palette.accentCta else palette.border),
+                                    modifier = Modifier
+                                        .clickable { onSelectWebUiTheme(theme.id) }
+                                        .testTag("settings_web_theme_${theme.id}")
+                                ) {
+                                    Text(
+                                        text = theme.name,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (active) palette.onAccentCta else palette.textPrimary,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
 
                 SectionHeader("Voice & Read-Aloud", palette)
 
@@ -549,7 +657,7 @@ fun EngineSettingsScreen(
                                 if (signingIn) {
                                     CircularProgressIndicator(modifier = Modifier.size(18.dp), color = palette.onAccentCta, strokeWidth = 2.dp)
                                 } else {
-                                    Icon(Icons.Rounded.Login, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.AutoMirrored.Rounded.Login, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text("Sign in with Google", fontWeight = FontWeight.SemiBold)
                                 }

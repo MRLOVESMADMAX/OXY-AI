@@ -247,12 +247,12 @@ data class ChatMessage(
     }
 
     fun parsedTraceSteps(): List<AgentTraceStep> {
-        val raw = activeBranch()?.traceSteps ?: traceSteps
+        val raw = activeBranch()?.traceSteps?.takeIf { it.isNotEmpty() } ?: traceSteps
         return raw.map { AgentTraceStep.fromMap(it) }
     }
 
     fun parsedSources(): List<CitedSource> {
-        val raw = activeBranch()?.sources ?: sources
+        val raw = activeBranch()?.sources?.takeIf { it.isNotEmpty() } ?: sources
         return raw.map { CitedSource.fromMap(it) }.filter { it.url.isNotBlank() }
     }
 }
@@ -303,6 +303,23 @@ data class AttachedDocument(
     val extractedText: String
 )
 
+data class OxyTokenUsageStats(
+    val todayInputTokens: Long = 0L,
+    val todayOutputTokens: Long = 0L,
+    val weekInputTokens: Long = 0L,
+    val weekOutputTokens: Long = 0L,
+    val monthInputTokens: Long = 0L,
+    val monthOutputTokens: Long = 0L,
+    val lifetimeInputTokens: Long = 0L,
+    val lifetimeOutputTokens: Long = 0L,
+    val lifetimeTurns: Long = 0L
+) {
+    val todayTotal: Long get() = todayInputTokens + todayOutputTokens
+    val weekTotal: Long get() = weekInputTokens + weekOutputTokens
+    val monthTotal: Long get() = monthInputTokens + monthOutputTokens
+    val lifetimeTotal: Long get() = lifetimeInputTokens + lifetimeOutputTokens
+}
+
 data class OxySettings(
     val onDeviceModelPath: String = "",
     val ttsSpeechRate: Float = 1.0f,
@@ -310,22 +327,53 @@ data class OxySettings(
     val activePersonaId: String = "builtin_oxy_core",
     val themeMode: OxyThemeMode = OxyThemeMode.DARK,
     val contextLength: Int = DEFAULT_CONTEXT_LENGTH,
-    val temperature: Float = 0.7f,
+    val temperature: Float = 0.45f,
     val maxTokens: Int = DEFAULT_MAX_OUTPUT_TOKENS,
     val deepThinkEnabled: Boolean = false,
-    val hasCompletedInitialModelPicker: Boolean = false
+    val hasCompletedInitialModelPicker: Boolean = false,
+    val turboSpeedMode: Boolean = true,
+    val preferredWebUiThemeId: String = "obsidian_glass",
+    val apiServerKey: String = "",
+    val apiServerPort: Int = DEFAULT_API_PORT,
+    val apiRequireApproval: Boolean = true,
+    val remoteApiEnabled: Boolean = false,
+    val remoteApiBaseUrl: String = "",
+    val remoteApiKey: String = "",
+    val remoteServerName: String = "",
+    val remoteModelName: String = "",
+    val localDeviceId: String = "",
+    val geminiSideBrainEnabled: Boolean = true
 ) {
-    val activeModelDisplayName: String
+    val isRemoteServerConfigured: Boolean
+        get() = remoteApiEnabled && remoteApiBaseUrl.isNotBlank() && remoteApiKey.isNotBlank()
+
+    val localModelDisplayName: String
         get() {
             val fileName = onDeviceModelPath.substringAfterLast('/').trim()
             if (fileName.isBlank()) return "Select Offline Model"
+            if (fileName.equals("Qwen2.5-1.5B-Instruct_q8_ekv1280.task", ignoreCase = true)) {
+                return "OXY 4.1 Flagship"
+            }
+            if (fileName.equals("Qwen2.5-Coder-1.5B-Instruct_int4.litertlm", ignoreCase = true)) {
+                return "Qwen2.5 1.5B (Legacy Q8)"
+            }
             return OxyOpenSourceModelSpec.curatedDownloadableModels
                 .firstOrNull { it.fileName.equals(fileName, ignoreCase = true) }
                 ?.shortBadge
                 ?: fileName.substringBeforeLast('.').take(26)
         }
 
+    val activeModelDisplayName: String
+        get() {
+            if (isRemoteServerConfigured) {
+                val remoteLabel = remoteModelName.ifBlank { remoteServerName.ifBlank { "OXY Server" } }
+                return "Remote • ${remoteLabel.take(18)}"
+            }
+            return localModelDisplayName
+        }
+
     companion object {
+        const val DEFAULT_API_PORT = 8787
         const val MIN_CONTEXT_LENGTH = 1024
         const val DEFAULT_CONTEXT_LENGTH = 4096
         const val MAX_CONTEXT_LENGTH = 16384
@@ -342,16 +390,31 @@ object OxyOpenSourceModelSpec {
 
     val curatedDownloadableModels: List<DownloadableModelSpec> = listOf(
         DownloadableModelSpec(
+            id = "qwen3_1_7b_int4_litertlm",
+            title = "OXY 4.1 Coder Int4 (Qwen3 1.7B • 15+ tok/s)",
+            shortBadge = "Qwen3 1.7B",
+            subtitle = "Real Int4 GPU-accelerated Qwen3 1.7B (~932 MB) with instant non-thinking mode — fast 15+ tok/s chat, sharper understanding & clean web dev.",
+            fileName = "Qwen3-1.7B_dynamic_wi4b32_afp32.litertlm",
+            downloadUrl = "https://huggingface.co/litert-community/Qwen3-1.7B/resolve/main/Qwen3-1.7B_dynamic_wi4b32_afp32.litertlm",
+            approxSizeLabel = "~932 MB",
+            format = LocalModelFormat.LITERT_LM,
+            recommendedRamGb = 4,
+            supportsContextNote = "Recommended • Fast Int4 GPU (15+ tok/s)",
+            fallbackUrls = listOf(
+                "https://huggingface.co/litert-community/Qwen3-1.7B/resolve/main/Qwen3_1.7B.litertlm"
+            )
+        ),
+        DownloadableModelSpec(
             id = "gemma3_1b_int4_task",
-            title = "OXY 4.1 Gemma 3 Fast (1B Int4)",
-            shortBadge = "OXY 4.1 Gemma 3",
-            subtitle = "Fast ~555 MB Gemma 3 1B model — snappy token output, smart daily chat, and smooth performance on 4GB+ RAM phones.",
+            title = "OXY 4.1 Gemma 3 Fast (1B Int4 • 18-35 tok/s)",
+            shortBadge = "Gemma 3 1B",
+            subtitle = "Ultra-light ~555 MB Gemma 3 1B Int4 model — fast 18-35 tok/s replies and smooth everyday chat on 4GB+ RAM phones.",
             fileName = "gemma3-1b-it-int4.task",
             downloadUrl = "https://huggingface.co/naughtyeth/gemma3-1b-it-int4/resolve/main/gemma3-1b-it-int4.task",
             approxSizeLabel = "~555 MB",
             format = LocalModelFormat.MEDIAPIPE_TASK,
             recommendedRamGb = 4,
-            supportsContextNote = "In-app .task • Fast Gemma 3",
+            supportsContextNote = "In-app .task • Fast Int4 4GB+ RAM",
             fallbackUrls = listOf(
                 "https://huggingface.co/AfiOne/gemma3-1b-it-int4.task/resolve/main/gemma3-1b-it-int4.task",
                 "https://huggingface.co/Productproduct/Instamath-works/resolve/main/gemma3-1B-it-int4.task"
@@ -359,36 +422,64 @@ object OxyOpenSourceModelSpec {
         ),
         DownloadableModelSpec(
             id = "qwen25_1_5b_task",
-            title = "OXY 4.1 Local Flagship (1.5B Int8)",
+            title = "OXY 4.1 Local Flagship (1.5B 4K GPU)",
             shortBadge = "OXY 4.1 Flagship",
-            subtitle = "Balanced flagship offline model — smart daily chat, coding, Hinglish, and clean structured answers right on your phone.",
-            fileName = "Qwen2.5-1.5B-Instruct_q8_ekv1280.task",
-            downloadUrl = "https://huggingface.co/litert-community/Qwen2.5-1.5B-Instruct/resolve/main/Qwen2.5-1.5B-Instruct_multi-prefill-seq_q8_ekv1280.task",
+            subtitle = "High-accuracy 1.5B Q8 Instruct model with 4K context window — sharp reasoning, Hinglish, and clean structured replies on-device.",
+            fileName = "Qwen2.5-1.5B-Instruct_q8_ekv4096.litertlm",
+            downloadUrl = "https://huggingface.co/litert-community/Qwen2.5-1.5B-Instruct/resolve/main/Qwen2.5-1.5B-Instruct_multi-prefill-seq_q8_ekv4096.litertlm",
             approxSizeLabel = "~1.6 GB",
+            format = LocalModelFormat.LITERT_LM,
+            recommendedRamGb = 6,
+            supportsContextNote = "LiteRT-LM 4K GPU • 6GB+ RAM",
+            fallbackUrls = listOf(
+                "https://huggingface.co/litert-community/Qwen2.5-1.5B-Instruct/resolve/main/Qwen2.5-1.5B-Instruct_multi-prefill-seq_q8_ekv1280.task"
+            )
+        ),
+        DownloadableModelSpec(
+            id = "gemma4_e2b_litertlm",
+            title = "Gemma 4 E2B Instruct (Frontier 2B)",
+            shortBadge = "Gemma 4 E2B",
+            subtitle = "Google's next-gen Gemma 4 E2B (~2.58 GB, mmap ~1 GB active RAM) — smartest offline reasoning, coding, Hinglish & multi-turn accuracy.",
+            fileName = "gemma-4-E2B-it.litertlm",
+            downloadUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
+            approxSizeLabel = "~2.58 GB",
+            format = LocalModelFormat.LITERT_LM,
+            recommendedRamGb = 6,
+            supportsContextNote = "LiteRT-LM .litertlm • Frontier 6GB+ RAM"
+        ),
+        DownloadableModelSpec(
+            id = "deepseek_r1_1_5b_task",
+            title = "DeepSeek R1 Distill Qwen (1.5B Reasoning)",
+            shortBadge = "DeepSeek R1 1.5B",
+            subtitle = "Step-by-step reasoning specialist (~1.86 GB .task) trained for math, logic, debugging, and complex problem solving offline.",
+            fileName = "deepseek_q8_ekv1280.task",
+            downloadUrl = "https://huggingface.co/litert-community/DeepSeek-R1-Distill-Qwen-1.5B/resolve/main/deepseek_q8_ekv1280.task",
+            approxSizeLabel = "~1.86 GB",
             format = LocalModelFormat.MEDIAPIPE_TASK,
             recommendedRamGb = 6,
-            supportsContextNote = "In-app .task • Balanced Flagship"
+            supportsContextNote = "In-app .task • Deep Reasoning 6GB+ RAM"
         ),
         DownloadableModelSpec(
             id = "qwen25_3b_litertlm",
-            title = "Qwen 2.5 3B Instruct (8GB Pro)",
-            shortBadge = "Qwen 2.5 3B (8GB)",
-            subtitle = "High-intelligence 3B Instruct coding & reasoning model optimized for 8GB+ RAM Android devices with surgical Diff-Patch edits.",
-            fileName = "Qwen2.5-3B-Instruct-8GB.litertlm",
-            downloadUrl = "https://huggingface.co/mlboydaisuke/Qwen2.5-3B-Instruct-LiteRT/resolve/main/model.litertlm",
-            approxSizeLabel = "~1.75 GB",
+            title = "Qwen 2.5 Coder 3B Instruct (8GB Pro)",
+            shortBadge = "Qwen2.5 Coder 3B",
+            subtitle = "Official 3B Coding specialist (~3.4 GB) for 8GB+ RAM Android devices — deep full-stack architecture and surgical multi-file edits.",
+            fileName = "Qwen2.5_Coder_3B_It.litertlm",
+            downloadUrl = "https://huggingface.co/litert-community/Qwen2.5-Coder-3B-Instruct/resolve/main/Qwen2.5_Coder_3B_It.litertlm",
+            approxSizeLabel = "~3.4 GB",
             format = LocalModelFormat.LITERT_LM,
             recommendedRamGb = 8,
             supportsContextNote = "LiteRT-LM .litertlm • 8GB+ RAM Coding Pro",
             fallbackUrls = listOf(
-                "https://huggingface.co/litert-community/Qwen2.5-Coder-3B-Instruct/resolve/main/Qwen2.5_Coder_3B_It.litertlm"
+                "https://huggingface.co/mlboydaisuke/Qwen2.5-3B-Instruct-LiteRT/resolve/main/model.litertlm"
             )
         )
     )
 
     fun isDeprecatedSmallModelFileName(fileName: String): Boolean {
         val lower = fileName.lowercase()
-        return lower.contains("smollm") && lower.contains("135m")
+        return (lower.contains("smollm") && lower.contains("135m")) ||
+            (lower.contains("qwen3") && lower.contains("0.6b"))
     }
 
     fun buildSkillMd(

@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/oxy_launcher_icon_1796299012791"
+        android:drawable="@drawable/oxy_ai_logo"
         android:gravity="center" />
 </layer-list>

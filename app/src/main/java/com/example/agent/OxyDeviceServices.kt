@@ -81,7 +81,7 @@ class OxyTtsController(context: Context) {
     init {
         tts = TextToSpeech(context.applicationContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
-                val indianEnglish = Locale("en", "IN")
+                val indianEnglish = Locale.forLanguageTag("en-IN")
                 val result = tts?.setLanguage(indianEnglish)
                 if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
                     tts?.setLanguage(Locale.US)

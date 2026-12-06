@@ -1,6 +1,8 @@
 package com.example.agent
 
+import android.app.ActivityManager
 import android.content.Context
+import android.os.Build
 import android.util.Log
 import com.example.data.model.ChatMessage
 import com.google.ai.edge.litertlm.Backend as LiteRtBackend
@@ -19,6 +21,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -26,11 +29,14 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "OxyOnDeviceRunner"
+private const val GPU_GUARD_PREFS = "oxy_gpu_accel_guard"
 
 data class OnDeviceGenerationResult(
     val text: String,
@@ -38,7 +44,11 @@ data class OnDeviceGenerationResult(
     val loadedBudgetTokens: Int,
     val turnId: String = "",
     val completedSingleTurn: Boolean = true,
-    val hitRepetitionLoop: Boolean = false
+    val hitRepetitionLoop: Boolean = false,
+    val backendLabel: String = "CPU",
+    val decodedTokens: Int = 0,
+    val decodeElapsedMs: Long = 0L,
+    val reasoningTrace: String = ""
 )
 
 internal data class StopMarkerScanResult(
@@ -70,6 +80,13 @@ class MissingOfflineModelException(message: String) : IllegalStateException(mess
 class OxyOnDeviceRunner(context: Context) {
     private val appContext = context.applicationContext
     private val engineMutex = Mutex()
+    private val isGenerationRunning = AtomicBoolean(false)
+
+    @Volatile
+    private var pendingShutdownAfterGeneration = false
+
+    @Volatile
+    private var pendingSwitchModelPath: String? = null
 
     private var loadedModelPath: String? = null
     private var loadedRequestedTokens: Int = -1
@@ -79,11 +96,50 @@ class OxyOnDeviceRunner(context: Context) {
     private var llmInference: LlmInference? = null
     private var liteRtEngine: LiteRtEngine? = null
 
+    @Volatile
+    private var pendingMediaPipeDoneLatch: CountDownLatch? = null
+
+    @Volatile
+    private var mediaPipeEngineWedged: Boolean = false
+
+    val currentBackendLabel: String
+        get() = loadedBackendLabel
+
+    val isEngineWarm: Boolean
+        get() = llmInference != null || liteRtEngine != null
+
     fun isModelFileReady(modelPath: String): Boolean {
         if (modelPath.isBlank()) return false
         val file = File(modelPath)
         return file.exists() && file.isFile && file.length() > 64L * 1024L &&
             file.extension.lowercase() in SUPPORTED_EXTENSIONS
+    }
+
+    /**
+     * Pre-warms the native LiteRT-LM or MediaPipe GPU/CPU engine in the background so the first
+     * chat prompt or remote OXY API request streams immediately at 15+ tok/s with zero cold-load stall.
+     */
+    suspend fun warmUpModel(
+        modelPath: String,
+        contextLength: Int,
+        turboSpeedMode: Boolean
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val cleanPath = modelPath.trim()
+        val file = File(cleanPath)
+        if (!isModelFileReady(cleanPath)) {
+            return@withContext Result.failure(MissingOfflineModelException("Offline model file is not ready."))
+        }
+        engineMutex.withLock {
+            runCatching {
+                val targetBudget = computeRamSafeBudgetCap(contextLength, file.name, turboSpeedMode)
+                if (file.extension.equals("litertlm", ignoreCase = true)) {
+                    getOrCreateLiteRtEngine(modelFile = file, requestedMaxTokens = targetBudget)
+                } else {
+                    getOrCreateMediaPipeEngine(modelFile = file, requestedMaxTokens = targetBudget)
+                }
+                "$loadedBackendLabel • $loadedActualBudget KV"
+            }
+        }
     }
 
     suspend fun generateReplyStream(
@@ -93,6 +149,11 @@ class OxyOnDeviceRunner(context: Context) {
         userPrompt: String,
         contextLength: Int,
         temperature: Float,
+        topK: Int = 40,
+        topP: Float = 0.90f,
+        turboSpeedMode: Boolean = true,
+        deepThinkEnabled: Boolean = false,
+        isShortConversationalTurn: Boolean = false,
         turnId: String = UUID.randomUUID().toString(),
         onWarmupStatus: suspend (String) -> Unit = {},
         onTokenDelta: suspend (accumulatedText: String) -> Unit
@@ -116,33 +177,71 @@ class OxyOnDeviceRunner(context: Context) {
             )
         }
 
+        val effectiveSystemInstruction = applySystemPromptControls(
+            systemInstruction = systemInstruction,
+            modelFileName = modelFile.name,
+            deepThinkEnabled = deepThinkEnabled
+        )
+        val effectiveUserPrompt = applyModelPromptControls(
+            userPrompt = userPrompt,
+            modelFileName = modelFile.name,
+            deepThinkEnabled = deepThinkEnabled
+        )
         val turnGuard = SingleTurnResponseGuard(turnId)
 
         engineMutex.withLock {
-            if (ext == "litertlm") {
-                runLiteRtLmGenerationLocked(
-                    modelFile = modelFile,
-                    systemInstruction = systemInstruction,
-                    recentHistory = recentHistory,
-                    userPrompt = userPrompt,
-                    contextLength = contextLength,
-                    temperature = temperature,
-                    turnGuard = turnGuard,
-                    onWarmupStatus = onWarmupStatus,
-                    onTokenDelta = onTokenDelta
-                )
-            } else {
-                runMediaPipeTaskGenerationLocked(
-                    modelFile = modelFile,
-                    systemInstruction = systemInstruction,
-                    recentHistory = recentHistory,
-                    userPrompt = userPrompt,
-                    contextLength = contextLength,
-                    temperature = temperature,
-                    turnGuard = turnGuard,
-                    onWarmupStatus = onWarmupStatus,
-                    onTokenDelta = onTokenDelta
-                )
+            pendingShutdownAfterGeneration = false
+            pendingSwitchModelPath = null
+            isGenerationRunning.set(true)
+            try {
+                if (ext == "litertlm") {
+                    runLiteRtLmGenerationLocked(
+                        modelFile = modelFile,
+                        systemInstruction = effectiveSystemInstruction,
+                        recentHistory = recentHistory,
+                        userPrompt = effectiveUserPrompt,
+                        contextLength = contextLength,
+                        temperature = temperature,
+                        topK = topK,
+                        topP = topP,
+                        turboSpeedMode = turboSpeedMode,
+                        deepThinkEnabled = deepThinkEnabled,
+                        isShortConversationalTurn = isShortConversationalTurn,
+                        turnGuard = turnGuard,
+                        onWarmupStatus = onWarmupStatus,
+                        onTokenDelta = onTokenDelta
+                    )
+                } else {
+                    runMediaPipeTaskGenerationLocked(
+                        modelFile = modelFile,
+                        systemInstruction = effectiveSystemInstruction,
+                        recentHistory = recentHistory,
+                        userPrompt = effectiveUserPrompt,
+                        contextLength = contextLength,
+                        temperature = temperature,
+                        topK = topK,
+                        topP = topP,
+                        turboSpeedMode = turboSpeedMode,
+                        deepThinkEnabled = deepThinkEnabled,
+                        isShortConversationalTurn = isShortConversationalTurn,
+                        turnGuard = turnGuard,
+                        onWarmupStatus = onWarmupStatus,
+                        onTokenDelta = onTokenDelta
+                    )
+                }
+            } finally {
+                isGenerationRunning.set(false)
+                val deferredSwitch = pendingSwitchModelPath
+                if (pendingShutdownAfterGeneration ||
+                    (deferredSwitch != null && loadedModelPath != null && loadedModelPath != deferredSwitch)
+                ) {
+                    pendingShutdownAfterGeneration = false
+                    pendingSwitchModelPath = null
+                    closeAllLoadedEnginesLocked()
+                    loadedModelPath = null
+                    loadedRequestedTokens = -1
+                    loadedActualBudget = 1280
+                }
             }
         }
     }
@@ -154,17 +253,22 @@ class OxyOnDeviceRunner(context: Context) {
         userPrompt: String,
         contextLength: Int,
         temperature: Float,
+        topK: Int,
+        topP: Float,
+        turboSpeedMode: Boolean,
+        deepThinkEnabled: Boolean,
+        isShortConversationalTurn: Boolean,
         turnGuard: SingleTurnResponseGuard,
         onWarmupStatus: suspend (String) -> Unit,
         onTokenDelta: suspend (accumulatedText: String) -> Unit
     ): OnDeviceGenerationResult {
-        val targetBudget = contextLength.coerceIn(1024, 16384)
+        val targetBudget = computeRamSafeBudgetCap(contextLength, modelFile.name, turboSpeedMode)
         val needsColdLoad = liteRtEngine == null ||
             loadedModelPath != modelFile.absolutePath ||
             loadedRequestedTokens != targetBudget
 
         if (needsColdLoad) {
-            onWarmupStatus("Loading ${modelFile.name} (LiteRT-LM) into device RAM…")
+            onWarmupStatus("Loading ${modelFile.name} (LiteRT-LM GPU/CPU)…")
         }
 
         val engine = getOrCreateLiteRtEngine(modelFile = modelFile, requestedMaxTokens = targetBudget)
@@ -180,10 +284,11 @@ class OxyOnDeviceRunner(context: Context) {
             totalKvBudgetTokens = actualBudget
         )
 
+        val minTemp = minSafeTemperatureForModel(modelFile.name)
         val samplerConfig = SamplerConfig(
-            topK = 40,
-            topP = 0.92,
-            temperature = temperature.coerceIn(0.35f, 1.4f).toDouble()
+            topK = topK.coerceIn(8, 64),
+            topP = topP.coerceIn(0.60f, 0.98f).toDouble(),
+            temperature = temperature.coerceIn(minTemp, 1.4f).toDouble()
         )
         val initialMessages = fittedHistory.mapNotNull { msg ->
             val trimmed = msg.content.trim()
@@ -203,6 +308,9 @@ class OxyOnDeviceRunner(context: Context) {
         val stoppedAtRepetitionLoop = AtomicBoolean(false)
         val callerContext = currentCoroutineContext()
         var lastPushMs = 0L
+        var firstDecodeMs = 0L
+        var lastDecodeMs = 0L
+        var decodedChunkCount = 0
 
         try {
             try {
@@ -211,26 +319,44 @@ class OxyOnDeviceRunner(context: Context) {
                         return@collect
                     }
                     val piece = chunk.toString()
+                    val now = System.currentTimeMillis()
                     if (piece.isNotEmpty()) {
+                        if (firstDecodeMs == 0L) firstDecodeMs = now
+                        lastDecodeMs = now
+                        decodedChunkCount++
                         accumulated.append(piece)
                     }
-                    val scanned = extractCleanPrefixBeforeStop(
-                        rawText = accumulated.toString(),
-                        isStreamingChunk = true
-                    )
-                    if (scanned.hitStopMarker || scanned.hitRepetitionLoop) {
-                        if (scanned.hitRepetitionLoop) {
-                            stoppedAtRepetitionLoop.set(true)
+                    // Fast O(1) tail stop-marker check on every token; full regex/loop scan + Compose push
+                    // throttled to 150ms in Turbo mode so UI recomposition never competes with GPU/CPU decode.
+                    val pushIntervalMs = if (turboSpeedMode) 150L else 120L
+                    val hitTailStop = hasHardStopInTail(accumulated)
+                    if (hitTailStop || now - lastPushMs >= pushIntervalMs) {
+                        val rawSnapshot = accumulated.toString()
+                        val scanned = extractCleanPrefixBeforeStop(
+                            rawText = rawSnapshot,
+                            isStreamingChunk = !hitTailStop
+                        )
+                        val decodeElapsedSoFar = if (firstDecodeMs > 0L) (now - firstDecodeMs).coerceAtLeast(0L) else 0L
+                        val hitEarlyGuard = shouldStopStreamingEarly(
+                            rawAccumulated = rawSnapshot,
+                            cleanText = scanned.cleanText,
+                            isShortTurn = isShortConversationalTurn,
+                            deepThinkEnabled = deepThinkEnabled,
+                            decodeElapsedMs = decodeElapsedSoFar
+                        )
+                        if (scanned.hitStopMarker || scanned.hitRepetitionLoop || hitEarlyGuard) {
+                            if (scanned.hitRepetitionLoop) {
+                                stoppedAtRepetitionLoop.set(true)
+                            }
+                            stoppedAtTurnBoundary.set(true)
+                            turnGuard.tryMarkCompleted()
+                            runCatching { conversation.cancelProcess() }
+                            return@collect
                         }
-                        stoppedAtTurnBoundary.set(true)
-                        turnGuard.tryMarkCompleted()
-                        runCatching { conversation.cancelProcess() }
-                        return@collect
-                    }
-                    val now = System.currentTimeMillis()
-                    if (now - lastPushMs >= 45L && !turnGuard.isCompleted()) {
-                        onTokenDelta(scanned.cleanText)
-                        lastPushMs = now
+                        if (!turnGuard.isCompleted()) {
+                            onTokenDelta(scanned.cleanText)
+                            lastPushMs = now
+                        }
                     }
                 }
             } catch (e: CancellationException) {
@@ -257,16 +383,53 @@ class OxyOnDeviceRunner(context: Context) {
                 !OxyDiffPatchEngine.isSimpleGreetingOrAck(userPrompt) &&
                 (approxUsedTokens >= (actualBudget * 0.90f).toInt() || looksTruncatedMidReply(finalStr))
 
+            val decodeMs = if (firstDecodeMs > 0L) (lastDecodeMs - firstDecodeMs).coerceAtLeast(150L) else 0L
+            val realTokens = maxOf(decodedChunkCount, (finalStr.length / 3.2f).toInt().coerceAtLeast(if (finalStr.isNotEmpty()) 1 else 0))
+            val extractedThought = if (deepThinkEnabled) extractReasoningTrace(accumulated.toString()) else ""
+
             return OnDeviceGenerationResult(
                 text = finalStr,
                 truncatedLikely = truncated,
                 loadedBudgetTokens = actualBudget,
                 turnId = turnGuard.turnId,
                 completedSingleTurn = true,
-                hitRepetitionLoop = hitLoop
+                hitRepetitionLoop = hitLoop,
+                backendLabel = loadedBackendLabel,
+                decodedTokens = realTokens,
+                decodeElapsedMs = decodeMs,
+                reasoningTrace = extractedThought
             )
         } finally {
             runCatching { conversation.close() }
+        }
+    }
+
+    private suspend fun awaitPendingMediaPipeDoneLocked(
+        maxWaitMs: Long,
+        onWarmupStatus: suspend (String) -> Unit
+    ): Boolean {
+        val latch = pendingMediaPipeDoneLatch ?: return true
+        if (latch.count == 0L) {
+            pendingMediaPipeDoneLatch = null
+            mediaPipeEngineWedged = false
+            return true
+        }
+        onWarmupStatus("Finishing previous turn…")
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (latch.count > 0L && System.currentTimeMillis() < deadline) {
+            currentCoroutineContext().ensureActive()
+            val remaining = (deadline - System.currentTimeMillis()).coerceIn(1L, 150L)
+            latch.await(remaining, TimeUnit.MILLISECONDS)
+        }
+        return if (latch.count == 0L) {
+            if (pendingMediaPipeDoneLatch === latch) {
+                pendingMediaPipeDoneLatch = null
+            }
+            mediaPipeEngineWedged = false
+            true
+        } else {
+            mediaPipeEngineWedged = true
+            false
         }
     }
 
@@ -277,17 +440,91 @@ class OxyOnDeviceRunner(context: Context) {
         userPrompt: String,
         contextLength: Int,
         temperature: Float,
+        topK: Int,
+        topP: Float,
+        turboSpeedMode: Boolean,
+        deepThinkEnabled: Boolean,
+        isShortConversationalTurn: Boolean,
         turnGuard: SingleTurnResponseGuard,
         onWarmupStatus: suspend (String) -> Unit,
         onTokenDelta: suspend (accumulatedText: String) -> Unit
     ): OnDeviceGenerationResult {
-        val targetBudget = contextLength.coerceIn(1024, 16384)
+        val settled = awaitPendingMediaPipeDoneLocked(maxWaitMs = 10_000L, onWarmupStatus = onWarmupStatus)
+        if (!settled || mediaPipeEngineWedged) {
+            Log.w(TAG, "Previous MediaPipe turn did not emit done=true in time; resetting engine cleanly")
+            onWarmupStatus("Refreshing local engine…")
+            detachAndResetMediaPipeEngineLocked()
+        }
+
+        return try {
+            executeMediaPipeSingleAttemptLocked(
+                modelFile = modelFile,
+                systemInstruction = systemInstruction,
+                recentHistory = recentHistory,
+                userPrompt = userPrompt,
+                contextLength = contextLength,
+                temperature = temperature,
+                topK = topK,
+                topP = topP,
+                turboSpeedMode = turboSpeedMode,
+                deepThinkEnabled = deepThinkEnabled,
+                isShortConversationalTurn = isShortConversationalTurn,
+                turnGuard = turnGuard,
+                onWarmupStatus = onWarmupStatus,
+                onTokenDelta = onTokenDelta
+            )
+        } catch (e: Throwable) {
+            if (e is CancellationException) throw e
+            if (!isPreviousInvocationBusyError(e)) throw e
+            // MediaPipe native LlmInference can stay wedged in is_processing_=true after an early cancel.
+            // Safely detach the wedged engine, recreate a fresh instance, and retry ONCE seamlessly.
+            Log.w(TAG, "MediaPipe reported busy previous invocation (${e.message}); refreshing engine and retrying once")
+            awaitPendingMediaPipeDoneLocked(maxWaitMs = 3_000L, onWarmupStatus = onWarmupStatus)
+            onWarmupStatus("Refreshing local engine…")
+            detachAndResetMediaPipeEngineLocked()
+            val retryGuard = SingleTurnResponseGuard("${turnGuard.turnId}_mp_recover")
+            executeMediaPipeSingleAttemptLocked(
+                modelFile = modelFile,
+                systemInstruction = systemInstruction,
+                recentHistory = recentHistory,
+                userPrompt = userPrompt,
+                contextLength = contextLength,
+                temperature = temperature,
+                topK = topK,
+                topP = topP,
+                turboSpeedMode = turboSpeedMode,
+                deepThinkEnabled = deepThinkEnabled,
+                isShortConversationalTurn = isShortConversationalTurn,
+                turnGuard = retryGuard,
+                onWarmupStatus = onWarmupStatus,
+                onTokenDelta = onTokenDelta
+            )
+        }
+    }
+
+    private suspend fun executeMediaPipeSingleAttemptLocked(
+        modelFile: File,
+        systemInstruction: String,
+        recentHistory: List<ChatMessage>,
+        userPrompt: String,
+        contextLength: Int,
+        temperature: Float,
+        topK: Int,
+        topP: Float,
+        turboSpeedMode: Boolean,
+        deepThinkEnabled: Boolean,
+        isShortConversationalTurn: Boolean,
+        turnGuard: SingleTurnResponseGuard,
+        onWarmupStatus: suspend (String) -> Unit,
+        onTokenDelta: suspend (accumulatedText: String) -> Unit
+    ): OnDeviceGenerationResult {
+        val targetBudget = computeRamSafeBudgetCap(contextLength, modelFile.name, turboSpeedMode)
         val needsColdLoad = llmInference == null ||
             loadedModelPath != modelFile.absolutePath ||
             loadedRequestedTokens != targetBudget
 
         if (needsColdLoad) {
-            onWarmupStatus("Loading ${modelFile.name} into device RAM…")
+            onWarmupStatus("Loading ${modelFile.name} (GPU/CPU)…")
         }
 
         val engine = getOrCreateMediaPipeEngine(
@@ -299,10 +536,11 @@ class OxyOnDeviceRunner(context: Context) {
             onWarmupStatus("Model active ($actualBudget KV • $loadedBackendLabel)")
         }
 
+        val minTemp = minSafeTemperatureForModel(modelFile.name)
         val sessionOptions = LlmInferenceSession.LlmInferenceSessionOptions.builder()
-            .setTemperature(temperature.coerceIn(0.35f, 1.4f))
-            .setTopK(40)
-            .setTopP(0.92f)
+            .setTemperature(temperature.coerceIn(minTemp, 1.4f))
+            .setTopK(topK.coerceIn(8, 64))
+            .setTopP(topP.coerceIn(0.60f, 0.98f))
             .build()
 
         val formattedPrompt = buildBudgetedChatTemplatePrompt(
@@ -317,43 +555,63 @@ class OxyOnDeviceRunner(context: Context) {
         val stoppedAtTurnBoundary = AtomicBoolean(false)
         val stoppedAtRepetitionLoop = AtomicBoolean(false)
         val cancelledExternally = AtomicBoolean(false)
+        val doneLatch = CountDownLatch(1)
         val job = currentCoroutineContext()[Job]
         val callerContext = currentCoroutineContext()
+        val lastNativePushMs = AtomicLong(0L)
+        val firstDecodeMs = AtomicLong(0L)
+        val lastDecodeMs = AtomicLong(0L)
+        val decodedChunkCount = AtomicInteger(0)
         val lastEmittedLength = AtomicInteger(-1)
         val deltaChannel = Channel<String>(Channel.CONFLATED)
         val boundaryCancelSignal = Channel<Unit>(Channel.CONFLATED)
 
-        session.addQueryChunk(formattedPrompt)
-
-        val future = session.generateResponseAsync { partialResult, done ->
-            if (!callerContext.isActive || turnGuard.isCompleted()) return@generateResponseAsync
-            if (!partialResult.isNullOrEmpty()) {
-                accumulated.append(partialResult)
-            }
-
-            val scanned = extractCleanPrefixBeforeStop(
-                rawText = accumulated.toString(),
-                isStreamingChunk = !done
-            )
-            if (scanned.hitStopMarker || scanned.hitRepetitionLoop) {
-                if (scanned.hitRepetitionLoop) {
-                    stoppedAtRepetitionLoop.set(true)
+        val future = try {
+            session.addQueryChunk(formattedPrompt)
+            pendingMediaPipeDoneLatch = doneLatch
+            session.generateResponseAsync { partialResult, done ->
+                // CRITICAL: Always count down doneLatch BEFORE any early return so the next turn
+                // knows MediaPipe's native is_processing_ flag has been released.
+                if (done) {
+                    doneLatch.countDown()
                 }
-                if (stoppedAtTurnBoundary.compareAndSet(false, true)) {
+                if (!callerContext.isActive || turnGuard.isCompleted()) return@generateResponseAsync
+                val now = System.currentTimeMillis()
+                if (!partialResult.isNullOrEmpty()) {
+                    firstDecodeMs.compareAndSet(0L, now)
+                    lastDecodeMs.set(now)
+                    decodedChunkCount.incrementAndGet()
+                    accumulated.append(partialResult)
+                }
+
+                // FAST PATH on MediaPipe native C++ worker thread:
+                // Never run regexes or O(N^2) loop scanners on every token here!
+                // Only O(1) tail hard-stop check + throttled raw snapshot handoff to collector coroutine.
+                val hitHardTailStop = hasHardStopInTail(accumulated)
+                if (hitHardTailStop && stoppedAtTurnBoundary.compareAndSet(false, true)) {
                     turnGuard.tryMarkCompleted()
                     boundaryCancelSignal.trySend(Unit)
                 }
-            }
 
-            val cleanSnapshot = scanned.cleanText
-            val prevLen = lastEmittedLength.get()
-            if (cleanSnapshot.length != prevLen || done) {
-                lastEmittedLength.set(cleanSnapshot.length)
-                deltaChannel.trySend(cleanSnapshot)
+                val nativePushMs = if (turboSpeedMode) 145L else 120L
+                val prevPush = lastNativePushMs.get()
+                if (done || hitHardTailStop || now - prevPush >= nativePushMs) {
+                    lastNativePushMs.set(now)
+                    deltaChannel.trySend(accumulated.toString())
+                }
+                if (done) {
+                    turnGuard.tryMarkCompleted()
+                }
             }
-            if (done) {
-                turnGuard.tryMarkCompleted()
+        } catch (t: Throwable) {
+            if (pendingMediaPipeDoneLatch === doneLatch) {
+                pendingMediaPipeDoneLatch = null
             }
+            doneLatch.countDown()
+            deltaChannel.close()
+            boundaryCancelSignal.close()
+            runCatching { session.close() }
+            throw t
         }
 
         val cancelHandle = job?.invokeOnCompletion { cause ->
@@ -373,17 +631,42 @@ class OxyOnDeviceRunner(context: Context) {
                 }
                 val collectorJob = launch {
                     var lastPushMs = 0L
-                    for (snapshot in deltaChannel) {
-                        val waitMs = 45L - (System.currentTimeMillis() - lastPushMs)
+                    for (rawSnapshot in deltaChannel) {
+                        val waitMs = 130L - (System.currentTimeMillis() - lastPushMs)
                         if (waitMs > 0L) {
                             delay(waitMs)
                         }
-                        var latest = snapshot
+                        var latestRaw = rawSnapshot
                         while (true) {
-                            latest = deltaChannel.tryReceive().getOrNull() ?: break
+                            latestRaw = deltaChannel.tryReceive().getOrNull() ?: break
                         }
-                        if (callerContext.isActive) {
-                            onTokenDelta(latest)
+                        // Run regex stop-marker & repetition-loop checks off the native decode thread
+                        val scanned = extractCleanPrefixBeforeStop(
+                            rawText = latestRaw,
+                            isStreamingChunk = true
+                        )
+                        val decodeStart = firstDecodeMs.get()
+                        val decodeElapsedSoFar = if (decodeStart > 0L) (System.currentTimeMillis() - decodeStart).coerceAtLeast(0L) else 0L
+                        val hitEarlyGuard = shouldStopStreamingEarly(
+                            rawAccumulated = latestRaw,
+                            cleanText = scanned.cleanText,
+                            isShortTurn = isShortConversationalTurn,
+                            deepThinkEnabled = deepThinkEnabled,
+                            decodeElapsedMs = decodeElapsedSoFar
+                        )
+                        if (scanned.hitStopMarker || scanned.hitRepetitionLoop || hitEarlyGuard) {
+                            if (scanned.hitRepetitionLoop) {
+                                stoppedAtRepetitionLoop.set(true)
+                            }
+                            if (stoppedAtTurnBoundary.compareAndSet(false, true)) {
+                                turnGuard.tryMarkCompleted()
+                                boundaryCancelSignal.trySend(Unit)
+                            }
+                        }
+                        val cleanSnapshot = scanned.cleanText
+                        if (callerContext.isActive && cleanSnapshot.length != lastEmittedLength.get()) {
+                            lastEmittedLength.set(cleanSnapshot.length)
+                            onTokenDelta(cleanSnapshot)
                         }
                         lastPushMs = System.currentTimeMillis()
                     }
@@ -434,27 +717,190 @@ class OxyOnDeviceRunner(context: Context) {
                 !OxyDiffPatchEngine.isSimpleGreetingOrAck(userPrompt) &&
                 (approxUsedTokens >= (actualBudget * 0.90f).toInt() || looksTruncatedMidReply(finalStr))
 
+            val decodeStart = firstDecodeMs.get()
+            val decodeMs = if (decodeStart > 0L) (lastDecodeMs.get() - decodeStart).coerceAtLeast(150L) else 0L
+            val realTokens = maxOf(decodedChunkCount.get(), (finalStr.length / 3.2f).toInt().coerceAtLeast(if (finalStr.isNotEmpty()) 1 else 0))
+            val extractedThought = if (deepThinkEnabled) extractReasoningTrace(bestRaw) else ""
+
             return OnDeviceGenerationResult(
                 text = finalStr,
                 truncatedLikely = truncated,
                 loadedBudgetTokens = actualBudget,
                 turnId = turnGuard.turnId,
                 completedSingleTurn = true,
-                hitRepetitionLoop = hitLoop
+                hitRepetitionLoop = hitLoop,
+                backendLabel = loadedBackendLabel,
+                decodedTokens = realTokens,
+                decodeElapsedMs = decodeMs,
+                reasoningTrace = extractedThought
             )
         } finally {
+            cancelHandle?.dispose()
             deltaChannel.close()
             boundaryCancelSignal.close()
             if (cancelledExternally.get() || stoppedAtTurnBoundary.get()) {
-                runCatching { future.get(1500, TimeUnit.MILLISECONDS) }
+                runCatching { session.cancelGenerateResponseAsync() }
             }
-            runCatching { session.close() }
+            // Wait for MediaPipe's native progress callback to emit done=true so the engine's
+            // internal is_processing_ flag resets BEFORE the next turn can start.
+            runCatching { doneLatch.await(8, TimeUnit.SECONDS) }
+            if (!future.isDone) {
+                runCatching { future.get(2_000, TimeUnit.MILLISECONDS) }
+            }
+            if (doneLatch.count == 0L && future.isDone) {
+                if (pendingMediaPipeDoneLatch === doneLatch) {
+                    pendingMediaPipeDoneLatch = null
+                }
+                mediaPipeEngineWedged = false
+                runCatching { session.close() }
+            } else {
+                // CRITICAL: Never close a MediaPipe C++ session while its native worker thread
+                // is still decoding — mark engine wedged so the next turn refreshes cleanly,
+                // and let a daemon thread close the dangling session once done=true arrives.
+                mediaPipeEngineWedged = true
+                val danglingSession = session
+                val danglingFuture = future
+                val danglingLatch = doneLatch
+                Thread({
+                    runCatching { danglingLatch.await(30, TimeUnit.SECONDS) }
+                    runCatching { danglingFuture.get(10, TimeUnit.SECONDS) }
+                    if (danglingLatch.count == 0L && danglingFuture.isDone) {
+                        if (pendingMediaPipeDoneLatch === danglingLatch) {
+                            pendingMediaPipeDoneLatch = null
+                            mediaPipeEngineWedged = false
+                        }
+                        runCatching { danglingSession.close() }
+                    }
+                }, "oxy-mp-session-cleanup").apply {
+                    isDaemon = true
+                    start()
+                }
+            }
+        }
+    }
+
+    private fun computeRamSafeBudgetCap(
+        requestedContextLength: Int,
+        modelFileName: String = "",
+        turboSpeedMode: Boolean = true
+    ): Int {
+        val clamped = requestedContextLength.coerceIn(1024, 16384)
+        val embeddedKvCap = parseEmbeddedKvCap(modelFileName)
+        val ramCap = runCatching {
+            val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            if (am != null) {
+                val info = ActivityManager.MemoryInfo()
+                am.getMemoryInfo(info)
+                val totalGb = info.totalMem / (1024.0 * 1024.0 * 1024.0)
+                val availGb = info.availMem / (1024.0 * 1024.0 * 1024.0)
+                when {
+                    info.lowMemory || availGb < 1.1 || totalGb < 5.5 -> 2048
+                    availGb < 1.8 || totalGb < 7.5 -> 4096
+                    else -> 8192
+                }
+            } else {
+                4096
+            }
+        }.getOrDefault(4096)
+        // In Turbo Speed Mode, keep 3072 KV tokens on >=6GB phones (2048 on <=5.5GB) so full
+        // single-file HTML/CSS/JS apps finish cleanly in one pass without truncating mid-style or mid-script.
+        val turboCap = when {
+            !turboSpeedMode -> clamped
+            clamped <= 4096 && ramCap <= 2048 -> 2048
+            clamped <= 4096 -> 3072
+            else -> clamped
+        }
+        val baseCap = minOf(clamped, ramCap, turboCap)
+        return if (embeddedKvCap != null) minOf(baseCap, embeddedKvCap) else baseCap
+    }
+
+    private fun shouldAttemptGpuBackend(engineKey: String): Boolean {
+        if (isLikelyEmulator()) return false
+        val hasGl31 = runCatching {
+            val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            (am?.deviceConfigurationInfo?.reqGlEsVersion ?: 0) >= 0x30001
+        }.getOrDefault(false)
+        if (!hasGl31) return false
+
+        val prefs = runCatching {
+            appContext.getSharedPreferences(GPU_GUARD_PREFS, Context.MODE_PRIVATE)
+        }.getOrNull() ?: return false
+
+        val blacklistKey = "gpu_blacklisted_$engineKey"
+        val inProgressKey = "gpu_in_progress_$engineKey"
+        if (prefs.getBoolean(blacklistKey, false)) return false
+        // If a previous GPU init triggered a native SIGABRT crash, auto-blacklist GPU on this device!
+        if (prefs.getBoolean(inProgressKey, false)) {
+            Log.w(TAG, "Previous GPU init crashed natively for $engineKey — switching permanently to safe CPU")
+            prefs.edit()
+                .putBoolean(inProgressKey, false)
+                .putBoolean(blacklistKey, true)
+                .commit()
+            return false
+        }
+        return true
+    }
+
+    private fun markGpuProbeStart(engineKey: String) {
+        runCatching {
+            appContext.getSharedPreferences(GPU_GUARD_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("gpu_in_progress_$engineKey", true)
+                .commit()
+        }
+    }
+
+    private fun markGpuProbeFinished(engineKey: String, succeeded: Boolean) {
+        runCatching {
+            appContext.getSharedPreferences(GPU_GUARD_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("gpu_in_progress_$engineKey", false)
+                .putBoolean("gpu_verified_$engineKey", succeeded)
+                .commit()
+        }
+    }
+
+    private fun isLikelyEmulator(): Boolean {
+        val fp = Build.FINGERPRINT.orEmpty().lowercase()
+        val model = Build.MODEL.orEmpty().lowercase()
+        val hw = Build.HARDWARE.orEmpty().lowercase()
+        val product = Build.PRODUCT.orEmpty().lowercase()
+        return fp.startsWith("generic") || fp.contains("emulator") ||
+            model.contains("emulator") || model.contains("android sdk built for") ||
+            hw.contains("goldfish") || hw.contains("ranchu") ||
+            product.contains("sdk_gphone") || product.contains("emulator")
+    }
+
+    private fun detachAndResetMediaPipeEngineLocked() {
+        val staleEngine = llmInference
+        val staleLatch = pendingMediaPipeDoneLatch
+        llmInference = null
+        pendingMediaPipeDoneLatch = null
+        mediaPipeEngineWedged = false
+        if (loadedModelPath != null && liteRtEngine == null) {
+            loadedModelPath = null
+            loadedRequestedTokens = -1
+        }
+        if (staleEngine != null) {
+            if (staleLatch == null || staleLatch.count == 0L) {
+                runCatching { staleEngine.close() }
+            } else {
+                // Never close native MediaPipe engine while an active C++ invocation is still running.
+                Thread({
+                    runCatching { staleLatch.await(30, TimeUnit.SECONDS) }
+                    if (staleLatch.count == 0L) {
+                        runCatching { staleEngine.close() }
+                    }
+                }, "oxy-mp-engine-cleanup").apply {
+                    isDaemon = true
+                    start()
+                }
+            }
         }
     }
 
     private fun closeAllLoadedEnginesLocked() {
-        runCatching { llmInference?.close() }
-        llmInference = null
+        detachAndResetMediaPipeEngineLocked()
         runCatching { liteRtEngine?.close() }
         liteRtEngine = null
     }
@@ -467,25 +913,34 @@ class OxyOnDeviceRunner(context: Context) {
 
         closeAllLoadedEnginesLocked()
 
-        val candidateBudgets = listOf(requestedMaxTokens, 12288, 8192, 4096, 2048, 1280)
+        val candidateBudgets = listOf(requestedMaxTokens, 4096, 2048, 1280, 1024)
             .filter { it <= requestedMaxTokens }
             .distinct()
-        val backendOrder = listOf(
-            LiteRtBackend.CPU() to "CPU",
-            LiteRtBackend.GPU() to "GPU"
-        )
+        val gpuCacheDir = runCatching {
+            File(appContext.cacheDir, "litert_gpu_cache").apply { mkdirs() }.absolutePath
+        }.getOrNull()
+
+        val tryGpu = shouldAttemptGpuBackend("litert")
+        val backendOrder = buildList {
+            if (tryGpu) add(LiteRtBackend.GPU() to "GPU")
+            add(LiteRtBackend.CPU() to "CPU")
+        }
         var lastError: Throwable? = null
 
         for (budget in candidateBudgets) {
             for ((backend, label) in backendOrder) {
+                val isGpu = label == "GPU"
+                if (isGpu) markGpuProbeStart("litert")
                 try {
                     val config = LiteRtEngineConfig(
                         modelPath = modelFile.absolutePath,
                         backend = backend,
-                        maxNumTokens = budget
+                        maxNumTokens = budget,
+                        cacheDir = gpuCacheDir
                     )
                     val created = LiteRtEngine(config)
                     created.initialize()
+                    if (isGpu) markGpuProbeFinished("litert", succeeded = true)
                     liteRtEngine = created
                     loadedModelPath = modelFile.absolutePath
                     loadedRequestedTokens = requestedMaxTokens
@@ -494,6 +949,7 @@ class OxyOnDeviceRunner(context: Context) {
                     Log.i(TAG, "Loaded LiteRT-LM ${modelFile.name} with maxTokens=$budget backend=$label")
                     return created
                 } catch (t: Throwable) {
+                    if (isGpu) markGpuProbeFinished("litert", succeeded = false)
                     lastError = t
                     Log.w(TAG, "LiteRT-LM init (maxTokens=$budget, backend=$label) failed: ${t.message}")
                 }
@@ -502,7 +958,7 @@ class OxyOnDeviceRunner(context: Context) {
 
         val detail = lastError?.localizedMessage ?: "Insufficient RAM or unsupported ABI"
         throw IllegalStateException(
-            "Unable to load ${modelFile.name} ($detail). Qwen 2.5 3B works best on 8GB+ RAM devices — close background apps or switch to 1B/1.5B.",
+            "Unable to load ${modelFile.name} ($detail). Close background apps or switch to a smaller Int4 model in Model Picker.",
             lastError
         )
     }
@@ -515,19 +971,21 @@ class OxyOnDeviceRunner(context: Context) {
 
         closeAllLoadedEnginesLocked()
 
-        val candidateBudgets = listOf(requestedMaxTokens, 12288, 8192, 4096, 2048, 1280, 1024)
+        val candidateBudgets = listOf(requestedMaxTokens, 4096, 2048, 1280, 1024)
             .filter { it <= requestedMaxTokens }
             .distinct()
-        // Prioritize CPU & Default first: Backend.GPU can natively SIGABRT on emulators/OpenCL-less drivers.
-        val backendOrder = listOf(
-            LlmInference.Backend.CPU to "CPU",
-            LlmInference.Backend.DEFAULT to "Auto",
-            LlmInference.Backend.GPU to "GPU"
-        )
+        val tryGpu = shouldAttemptGpuBackend("mediapipe")
+        val backendOrder = buildList {
+            if (tryGpu) add(LlmInference.Backend.GPU to "GPU")
+            add(LlmInference.Backend.CPU to "CPU")
+            add(LlmInference.Backend.DEFAULT to "Auto")
+        }
         var lastError: Throwable? = null
 
         for (budget in candidateBudgets) {
             for ((backend, label) in backendOrder) {
+                val isGpu = label == "GPU"
+                if (isGpu) markGpuProbeStart("mediapipe")
                 try {
                     val options = LlmInference.LlmInferenceOptions.builder()
                         .setModelPath(modelFile.absolutePath)
@@ -535,6 +993,7 @@ class OxyOnDeviceRunner(context: Context) {
                         .setPreferredBackend(backend)
                         .build()
                     val created = LlmInference.createFromOptions(appContext, options)
+                    if (isGpu) markGpuProbeFinished("mediapipe", succeeded = true)
                     llmInference = created
                     loadedModelPath = modelFile.absolutePath
                     loadedRequestedTokens = requestedMaxTokens
@@ -543,6 +1002,7 @@ class OxyOnDeviceRunner(context: Context) {
                     Log.i(TAG, "Loaded ${modelFile.name} with maxTokens=$budget backend=$label")
                     return created
                 } catch (t: Throwable) {
+                    if (isGpu) markGpuProbeFinished("mediapipe", succeeded = false)
                     lastError = t
                     Log.w(TAG, "LlmInference init attempt (maxTokens=$budget, backend=$label) failed: ${t.message}")
                 }
@@ -557,20 +1017,174 @@ class OxyOnDeviceRunner(context: Context) {
     }
 
     fun releaseForModelSwitch(newModelPath: String) {
-        if (loadedModelPath != null && loadedModelPath != newModelPath.trim()) {
-            shutdown()
+        val trimmed = newModelPath.trim()
+        if (loadedModelPath == null || loadedModelPath == trimmed) return
+        if (isGenerationRunning.get()) {
+            // Defer native close until active generation exits engineMutex
+            pendingSwitchModelPath = trimmed
+            return
+        }
+        if (engineMutex.tryLock()) {
+            try {
+                if (loadedModelPath != null && loadedModelPath != trimmed) {
+                    closeAllLoadedEnginesLocked()
+                    loadedModelPath = null
+                    loadedRequestedTokens = -1
+                    loadedActualBudget = 1280
+                }
+            } finally {
+                engineMutex.unlock()
+            }
+        } else {
+            pendingSwitchModelPath = trimmed
         }
     }
 
     fun shutdown() {
-        closeAllLoadedEnginesLocked()
-        loadedModelPath = null
-        loadedRequestedTokens = -1
-        loadedActualBudget = 1280
+        if (isGenerationRunning.get()) {
+            // Never close native C++ engine concurrently with an active decode thread!
+            pendingShutdownAfterGeneration = true
+            return
+        }
+        if (engineMutex.tryLock()) {
+            try {
+                closeAllLoadedEnginesLocked()
+                loadedModelPath = null
+                loadedRequestedTokens = -1
+                loadedActualBudget = 1280
+            } finally {
+                engineMutex.unlock()
+            }
+        } else {
+            pendingShutdownAfterGeneration = true
+        }
     }
 
     companion object {
+        const val DEFAULT_TARGET_TPS = 15f
         private val SUPPORTED_EXTENSIONS = setOf("task", "litertlm", "bin")
+
+        internal fun parseEmbeddedKvCap(modelFileName: String): Int? {
+            if (modelFileName.isBlank()) return null
+            val match = Regex("""ekv(\d{3,5})""", RegexOption.IGNORE_CASE).find(modelFileName) ?: return null
+            return match.groupValues[1].toIntOrNull()?.coerceIn(1024, 16384)
+        }
+
+        internal fun hasHardStopInTail(text: CharSequence): Boolean {
+            val len = text.length
+            if (len < 6) return false
+            val start = (len - 48).coerceAtLeast(0)
+            val tail = text.subSequence(start, len).toString()
+            for (marker in HARD_STOP_MARKERS) {
+                if (tail.contains(marker, ignoreCase = true)) return true
+            }
+            return false
+        }
+
+        /**
+         * Qwen3 models default to slow Thinking Mode (<think>...</think>), burning 100–300 seconds
+         * of hidden reasoning tokens on simple prompts unless `/no_think` is appended.
+         * Append `/no_think` automatically when Deep Think is OFF so Qwen3 1.7B streams immediately at 15+ tok/s.
+         */
+        internal fun applySystemPromptControls(
+            systemInstruction: String,
+            modelFileName: String,
+            deepThinkEnabled: Boolean
+        ): String {
+            val trimmed = systemInstruction.trim()
+            val isQwen3 = modelFileName.contains("qwen3", ignoreCase = true)
+            if (isQwen3 && !deepThinkEnabled &&
+                !trimmed.contains("/no_think", ignoreCase = true) &&
+                !trimmed.contains("/think", ignoreCase = true)
+            ) {
+                return if (trimmed.isEmpty()) "/no_think" else "$trimmed\n/no_think"
+            }
+            return trimmed
+        }
+
+        internal fun applyModelPromptControls(
+            userPrompt: String,
+            modelFileName: String,
+            deepThinkEnabled: Boolean
+        ): String {
+            val trimmed = userPrompt.trim()
+            if (trimmed.isEmpty()) return trimmed
+            val isQwen3 = modelFileName.contains("qwen3", ignoreCase = true)
+            if (isQwen3 && !deepThinkEnabled &&
+                !trimmed.contains("/no_think", ignoreCase = true) &&
+                !trimmed.contains("/think", ignoreCase = true)
+            ) {
+                return "$trimmed /no_think"
+            }
+            return trimmed
+        }
+
+        /**
+         * Prevents 1B–2B models from spending 1–2 minutes on simple greetings ("hello", "how are you")
+         * or burning hidden `<think>` tokens when Deep Think is OFF.
+         */
+        internal fun shouldStopStreamingEarly(
+            rawAccumulated: String,
+            cleanText: String,
+            isShortTurn: Boolean,
+            deepThinkEnabled: Boolean,
+            decodeElapsedMs: Long
+        ): Boolean {
+            val hasOpenThink = rawAccumulated.contains("<think>", ignoreCase = true) &&
+                !rawAccumulated.contains("</think>", ignoreCase = true)
+            if (hasOpenThink && !deepThinkEnabled) {
+                if (isShortTurn && (rawAccumulated.length >= 240 || decodeElapsedMs >= 7_000L)) return true
+                if (!isShortTurn && (rawAccumulated.length >= 900 || decodeElapsedMs >= 16_000L)) return true
+                return false
+            }
+            if (!isShortTurn) return false
+            val trimmed = cleanText.trim()
+            if (trimmed.length < 18) return false
+            val endsCleanSentence = trimmed.endsWith(".") || trimmed.endsWith("!") || trimmed.endsWith("?")
+            if (trimmed.length >= 240) return true
+            if (endsCleanSentence && trimmed.length >= 85) return true
+            if (endsCleanSentence && decodeElapsedMs >= 6_500L) return true
+            return false
+        }
+
+        internal fun isPoisonedRefusalAssistantTurn(text: String): Boolean {
+            val lower = text.trim().lowercase()
+            if (lower.isEmpty()) return false
+            return lower == "okay. let's begin!" ||
+                lower.contains("[verified fact]") ||
+                lower.contains("the context provided does not include") ||
+                lower.contains("provided context does not include") ||
+                lower.contains("context provided does not contain")
+        }
+
+        /**
+         * Model-family temperature floor:
+         * - DeepSeek R1 Distill recommends >= 0.50f to avoid repetitive <think> loops.
+         * - Gemma 3 / Gemma 4 benefit from >= 0.35f to avoid greedy loops.
+         * - Qwen 2.5 / Qwen3 deliver sharpest coding & factual precision at 0.18f+.
+         */
+        internal fun minSafeTemperatureForModel(modelPathOrName: String): Float {
+            return when {
+                modelPathOrName.contains("deepseek", ignoreCase = true) -> 0.50f
+                modelPathOrName.contains("gemma", ignoreCase = true) -> 0.35f
+                else -> 0.18f
+            }
+        }
+
+        internal fun isPreviousInvocationBusyError(throwable: Throwable?): Boolean {
+            var cur = throwable
+            while (cur != null) {
+                val msg = cur.message.orEmpty()
+                if (msg.contains("Previous invocation still processing", ignoreCase = true) ||
+                    msg.contains("Wait for done=true", ignoreCase = true) ||
+                    msg.contains("already processing", ignoreCase = true)
+                ) {
+                    return true
+                }
+                cur = cur.cause
+            }
+            return false
+        }
 
         private val HARD_STOP_MARKERS = listOf(
             "<|im_end|>",
@@ -582,6 +1196,9 @@ class OxyOnDeviceRunner(context: Context) {
             "<|end_header_id|>",
             "<end_of_turn>",
             "<start_of_turn>",
+            "<turn|>",
+            "<|turn>user",
+            "<|turn>system",
             "<｜end▁of▁sentence｜>",
             "<｜User｜>",
             "<｜Assistant｜>"
@@ -600,6 +1217,7 @@ class OxyOnDeviceRunner(context: Context) {
             "<｜",
             "<end_",
             "<start_",
+            "<turn|",
             "\nUser",
             "\nHuman",
             "\n### U",
@@ -622,8 +1240,8 @@ class OxyOnDeviceRunner(context: Context) {
             for (msg in recentHistory.asReversed()) {
                 val clean = msg.activeBranch()?.content ?: msg.content
                 if (clean.isBlank()) continue
-                // Skip corrupted/looped assistant history so retries never inherit degenerate tokens
-                if (msg.role == "assistant" && detectAndTrimRepetitionLoop(clean).second) continue
+                // Skip corrupted/looped or poisoned-refusal assistant history so retries never inherit degenerate tokens
+                if (msg.role == "assistant" && (detectAndTrimRepetitionLoop(clean).second || isPoisonedRefusalAssistantTurn(clean))) continue
                 val clipped = clean.trim().take(perTurnCap)
                 val cost = clipped.length + 24
                 if (used + cost > remaining) break
@@ -643,10 +1261,10 @@ class OxyOnDeviceRunner(context: Context) {
             val reserveOutputTokens = (totalKvBudgetTokens * 0.45f).toInt().coerceAtLeast(384)
             val inputBudgetChars = ((totalKvBudgetTokens - reserveOutputTokens).coerceAtLeast(300) * 3.0f).toInt()
 
-            val systemMax = (inputBudgetChars * 0.22f).toInt().coerceIn(140, 1100)
-            val trimmedSystem = systemInstruction.trim().take(systemMax)
+            val systemMax = (inputBudgetChars * 0.28f).toInt().coerceIn(180, 1450)
+            val trimmedSystem = preserveConstraintsInSystemTrim(systemInstruction.trim(), systemMax)
 
-            val promptMax = (inputBudgetChars * 0.62f).toInt().coerceIn(360, 6000)
+            val promptMax = (inputBudgetChars * 0.58f).toInt().coerceIn(360, 6000)
             val trimmedPrompt = userPrompt.trim().take(promptMax)
 
             val remainingForHistory = (inputBudgetChars - trimmedSystem.length - trimmedPrompt.length - 100)
@@ -659,8 +1277,12 @@ class OxyOnDeviceRunner(context: Context) {
             for (msg in recentHistory.asReversed()) {
                 val activeText = msg.activeBranch()?.content ?: msg.content
                 if (activeText.isBlank()) continue
-                // Skip corrupted/looped assistant turns so a failed output never poisons the next turn
-                if (msg.role == "assistant" && detectAndTrimRepetitionLoop(activeText).second) continue
+                // Skip corrupted/looped or poisoned-refusal assistant turns so a bad output never poisons the next turn
+                if (msg.role == "assistant") {
+                    if (detectAndTrimRepetitionLoop(activeText).second || isPoisonedRefusalAssistantTurn(activeText)) {
+                        continue
+                    }
+                }
                 val clipped = activeText.trim().take(perTurnCap)
                 val cost = clipped.length + 24
                 if (usedHistoryChars + cost > remainingForHistory) break
@@ -675,30 +1297,47 @@ class OxyOnDeviceRunner(context: Context) {
 
             return buildString {
                 if (trimmedSystem.isNotBlank()) {
-                    appendLine("Instruction: $trimmedSystem")
+                    appendLine(trimmedSystem)
                     appendLine()
                 }
                 if (fittedHistory.isNotEmpty()) {
-                    appendLine("Conversation so far:")
+                    appendLine("Prior context:")
                     fittedHistory.forEach { msg ->
-                        val roleLabel = if (msg.role == "assistant") "Assistant" else "User"
-                        appendLine("$roleLabel: ${msg.content}")
+                        val roleLabel = if (msg.role == "assistant") "Earlier reply" else "Earlier question"
+                        appendLine("- $roleLabel: ${msg.content}")
                     }
                     appendLine()
-                    append("User: ")
+                    appendLine("Now answer the user's latest message:")
                 }
                 append(trimmedPrompt)
             }
         }
 
+        internal fun preserveConstraintsInSystemTrim(system: String, maxChars: Int): String {
+            if (system.length <= maxChars) return system
+            val constraintTagIdx = system.indexOf("[CONSTRAINTS]")
+            val hardConstraintIdx = system.indexOf("[HARD_CONSTRAINTS]")
+            val anchorIdx = when {
+                constraintTagIdx >= 0 -> constraintTagIdx
+                hardConstraintIdx >= 0 -> hardConstraintIdx
+                else -> -1
+            }
+            if (anchorIdx <= 0) return system.take(maxChars)
+            val tailSection = system.substring(anchorIdx).take((maxChars * 0.45f).toInt().coerceAtLeast(120))
+            val headBudget = (maxChars - tailSection.length - 1).coerceAtLeast(60)
+            return system.take(headBudget).trimEnd() + "\n" + tailSection
+        }
+
         internal fun sanitizeEscapedModelOutput(raw: String): String {
             if (!raw.contains("\\n")) return raw
-            val hasEscapedStructure = raw.contains("\\n```") ||
-                raw.contains("```\\n") ||
-                raw.contains(">\\n<") ||
-                raw.contains("\\n\\n") ||
-                (raw.count { it == '\n' } <= 1 && Regex("\\\\n").findAll(raw).count() >= 3)
-            if (!hasEscapedStructure) return raw
+            val realNewlineCount = raw.count { it == '\n' }
+            val escapedNewlineCount = Regex("""\\n""").findAll(raw).count()
+            // Only unescape when the output genuinely emitted JSON-escaped newlines instead of real
+            // line breaks — never corrupt normal multi-line code that contains "\n" string literals!
+            val hasFenceEscapeWithoutRealLines = realNewlineCount <= 2 &&
+                (raw.contains("\\n```") || raw.contains("```\\n") || raw.contains(">\\n<"))
+            val isWholeOutputEscaped = realNewlineCount <= 2 && escapedNewlineCount >= 3
+            if (!hasFenceEscapeWithoutRealLines && !isWholeOutputEscaped) return raw
             return raw
                 .replace("\\r\\n", "\n")
                 .replace("\\n", "\n")
@@ -737,7 +1376,10 @@ class OxyOnDeviceRunner(context: Context) {
             }
 
             if (cutIdx >= 0) {
-                val cleaned = stripLeadingAssistantEcho(normalizedText.substring(0, cutIdx).trimEnd())
+                val cleaned = formatReasoningModelOutput(
+                    text = stripLeadingAssistantEcho(normalizedText.substring(0, cutIdx).trimEnd()),
+                    isStreamingChunk = false
+                )
                 val (deduped, hitLoop) = detectAndTrimRepetitionLoop(cleaned)
                 return StopMarkerScanResult(
                     cleanText = deduped,
@@ -746,7 +1388,10 @@ class OxyOnDeviceRunner(context: Context) {
                 )
             }
 
-            var displayText = stripLeadingAssistantEcho(normalizedText)
+            var displayText = formatReasoningModelOutput(
+                text = stripLeadingAssistantEcho(normalizedText),
+                isStreamingChunk = isStreamingChunk
+            )
             val (loopTrimmed, hitLoop) = detectAndTrimRepetitionLoop(displayText)
             if (hitLoop) {
                 return StopMarkerScanResult(
@@ -779,6 +1424,78 @@ class OxyOnDeviceRunner(context: Context) {
         }
 
         /**
+         * Cleans reasoning-model tags (`<think>...</think>` from DeepSeek R1 / Qwen3, or
+         * `<|thought|>...<|thought|>` from Gemma 4) so users see crisp answers rather than raw XML tags.
+         */
+        internal fun formatReasoningModelOutput(text: String, isStreamingChunk: Boolean): String {
+            if (!text.contains("<think>", ignoreCase = true) &&
+                !text.contains("</think>", ignoreCase = true) &&
+                !text.contains("<|thought|>", ignoreCase = true)
+            ) {
+                return text
+            }
+            // Strip Gemma 4 <|thought|>...<|thought|> blocks if a final answer follows
+            var working = text
+            val gemmaThoughtRegex = Regex("""<\|thought\|>[\s\S]*?<\|thought\|>\s*""", RegexOption.IGNORE_CASE)
+            if (gemmaThoughtRegex.containsMatchIn(working)) {
+                val after = working.replace(gemmaThoughtRegex, "").trim()
+                if (after.isNotEmpty()) working = after
+            }
+
+            val closeIdx = working.indexOf("</think>", ignoreCase = true)
+            if (closeIdx >= 0) {
+                val afterThink = working.substring(closeIdx + "</think>".length).trimStart()
+                if (afterThink.isNotEmpty()) {
+                    return afterThink
+                }
+                // Empty <think>\n\n</think> prefix from Qwen3 /no_think while real answer hasn't arrived yet
+                val inside = working.substring(0, closeIdx)
+                    .replace(Regex("""<think>""", RegexOption.IGNORE_CASE), "")
+                    .trim()
+                return if (inside.isEmpty()) "" else inside
+            }
+
+            // Still inside <think> before </think> arrives (suppress empty <think>\n while Qwen3 /no_think finishes closing tag)
+            val cleanedThought = working.replace(Regex("""<think>""", RegexOption.IGNORE_CASE), "").trimStart()
+            if (cleanedThought.isBlank()) return ""
+            return if (isStreamingChunk) {
+                "_Reasoning…_\n\n$cleanedThought"
+            } else {
+                cleanedThought
+            }
+        }
+
+        /**
+         * Extracts clean inner reasoning text from `<think>...</think>` or `<|thought|>...<|thought|>`
+         * ONLY when a real final answer follows, so Deep Think mode can display a collapsible
+         * Reasoning Chain inside the Agent Trace without cluttering the final reply.
+         */
+        internal fun extractReasoningTrace(rawText: String): String {
+            if (rawText.isBlank()) return ""
+            val gemmaMatch = Regex("""<\|thought\|>([\s\S]*?)<\|thought\|>""", RegexOption.IGNORE_CASE).find(rawText)
+            if (gemmaMatch != null) {
+                val thought = gemmaMatch.groupValues[1].trim()
+                val after = rawText.substring(gemmaMatch.range.last + 1).trim()
+                if (thought.length >= 12 && after.isNotEmpty()) {
+                    return thought.replace(Regex("\\n{3,}"), "\n\n").take(900)
+                }
+            }
+            val closeIdx = rawText.indexOf("</think>", ignoreCase = true)
+            if (closeIdx > 0) {
+                val after = rawText.substring(closeIdx + "</think>".length).trim()
+                if (after.isNotEmpty()) {
+                    val thought = rawText.substring(0, closeIdx)
+                        .replace(Regex("""<think>""", RegexOption.IGNORE_CASE), "")
+                        .trim()
+                    if (thought.length >= 12) {
+                        return thought.replace(Regex("\\n{3,}"), "\n\n").take(900)
+                    }
+                }
+            }
+            return ""
+        }
+
+        /**
          * Detects small-model token/line repetition loops (e.g. `console;\nconsole;`, alternating
          * 2-line JS loops, `ThisThisThisThis`, or empty triple-backtick fence spam) and trims the
          * output cleanly right before the loop starts.
@@ -798,9 +1515,10 @@ class OxyOnDeviceRunner(context: Context) {
             if (inlineRepeatMatch != null) {
                 val unit = inlineRepeatMatch.groupValues[1]
                 val trimmedUnit = unit.trim().lowercase()
-                // Ignore harmless horizontal dividers, indentation, or valid repeated empty HTML cells
-                val isHarmlessDivider = unit.all { it == ' ' || it == '\t' || it == '-' || it == '=' || it == '_' || it == '*' || it == '#' } ||
-                    trimmedUnit in setOf("<td></td>", "<th></th>", "<br>", "<br/>", "<br />", "<div></div>")
+                // Ignore harmless horizontal dividers, indentation, hex/numeric padding, or valid repeated HTML/CSS tokens
+                val isHarmlessDivider = trimmedUnit.length < 2 ||
+                    unit.all { it == ' ' || it == '\t' || it == '\n' || it == '\r' || it == '-' || it == '=' || it == '_' || it == '*' || it == '#' || it == '.' || it == '0' } ||
+                    trimmedUnit in setOf("<td></td>", "<th></th>", "<br>", "<br/>", "<br />", "<div></div>", "</div>", "</li>", "</td>", "</tr>", "0, ", "0px ")
                 if (!isHarmlessDivider) {
                     val absoluteStart = (text.length - tailWindow.length) + inlineRepeatMatch.range.first
                     return text.substring(0, absoluteStart + unit.length).trimEnd() to true
@@ -810,22 +1528,38 @@ class OxyOnDeviceRunner(context: Context) {
             // 3. Repeated identical lines or alternating 2-line / 3-line / 4-line cycles (e.g. Gemma 3 1B "console;" loops)
             val lines = text.lines()
             val nonBlankIndices = lines.indices.filter { lines[it].trim().isNotEmpty() }
-            if (nonBlankIndices.size >= 5) {
+            if (nonBlankIndices.size >= 4) {
                 val normLines = nonBlankIndices.map { lines[it].trim().replace(Regex("\\s+"), " ") }
+                val structuralClosers = setOf(
+                    "}", "};", "]", "],", ")", ");", "</div>", "</tr>", "</td>", "</li>", "</section>", "</ul>",
+                    "display: flex;", "align-items: center;", "justify-content: center;", "margin: 0;", "padding: 0;",
+                    "border: none;", "cursor: pointer;", "box-sizing: border-box;"
+                )
 
-                // 3a. 4+ consecutive identical non-trivial lines (ignoring single closing braces/brackets)
-                val lastNorm = normLines.last()
-                val isStructuralCloser = lastNorm in setOf("}", "};", "]", "],", ")", ");", "</div>", "</tr>", "</td>", "</li>")
-                if (!isStructuralCloser && lastNorm.length >= 2) {
-                    var sameCount = 1
-                    var k = normLines.lastIndex - 1
-                    while (k >= 0 && normLines[k] == lastNorm) {
-                        sameCount++
-                        k--
-                    }
-                    if (sameCount >= 4) {
-                        val firstRepeatLineIdx = nonBlankIndices[k + 1]
-                        return lines.take(firstRepeatLineIdx + 1).joinToString("\n").trimEnd() to true
+                // 3a. 3+ consecutive identical non-trivial lines (check both the last line and the
+                // second-to-last line so an in-progress partial streaming token never hides a loop!)
+                val checkPositions = buildList {
+                    add(normLines.lastIndex)
+                    if (normLines.size >= 4) add(normLines.lastIndex - 1)
+                }
+                for (anchorPos in checkPositions) {
+                    val anchorNorm = normLines[anchorPos]
+                    val isStructuralCloser = anchorNorm.lowercase() in structuralClosers
+                    if (!isStructuralCloser && anchorNorm.length >= 2) {
+                        var sameCount = 1
+                        var k = anchorPos - 1
+                        while (k >= 0 && normLines[k] == anchorNorm) {
+                            sameCount++
+                            k--
+                        }
+                        if (sameCount >= 3) {
+                            val firstRepeatLineIdx = nonBlankIndices[k + 1]
+                            val isDegenerateStub = anchorNorm.lowercase() in setOf(
+                                "console;", "console,", "console.", "return;", "break;", "continue;", "pass", "null;", "undefined;"
+                            )
+                            val keepLines = if (isDegenerateStub) firstRepeatLineIdx else firstRepeatLineIdx + 1
+                            return lines.take(keepLines).joinToString("\n").trimEnd() to true
+                        }
                     }
                 }
 
@@ -837,7 +1571,8 @@ class OxyOnDeviceRunner(context: Context) {
                         val block0 = tailSlice.subList(0, period)
                         val block1 = tailSlice.subList(period, period * 2)
                         val block2 = tailSlice.subList(period * 2, period * 3)
-                        if (block0 == block1 && block1 == block2) {
+                        val allStructural = block0.all { it.lowercase() in structuralClosers }
+                        if (!allStructural && block0 == block1 && block1 == block2) {
                             val cutAtNonBlankPos = normLines.size - (period * 2)
                             val cutLineIdx = nonBlankIndices[cutAtNonBlankPos]
                             return lines.take(cutLineIdx).joinToString("\n").trimEnd() to true
@@ -846,14 +1581,18 @@ class OxyOnDeviceRunner(context: Context) {
                 }
 
                 // 3c. Alternating near-duplicate cycle (e.g. input1/console;/input2/console;/input1/console;)
+                // Exclude valid CSS/HTML structural closers so normal stylesheet blocks never get falsely cut!
                 if (normLines.size >= 8) {
-                    val recent8 = normLines.takeLast(8)
-                    val uniqueCount = recent8.toSet().size
-                    if (uniqueCount <= 3) {
-                        val mostCommonCount = recent8.groupingBy { it }.eachCount().values.maxOrNull() ?: 0
-                        if (mostCommonCount >= 4) {
-                            val cutLineIdx = nonBlankIndices[normLines.size - 6]
-                            return lines.take(cutLineIdx).joinToString("\n").trimEnd() to true
+                    val recent = normLines.takeLast(8)
+                    val nonStructuralRecent = recent.filterNot { it.lowercase() in structuralClosers }
+                    if (nonStructuralRecent.size >= 6) {
+                        val uniqueCount = nonStructuralRecent.toSet().size
+                        if (uniqueCount <= 3) {
+                            val mostCommonCount = nonStructuralRecent.groupingBy { it }.eachCount().values.maxOrNull() ?: 0
+                            if (mostCommonCount >= 4) {
+                                val cutLineIdx = nonBlankIndices[(normLines.size - 6).coerceAtLeast(0)]
+                                return lines.take(cutLineIdx).joinToString("\n").trimEnd() to true
+                            }
                         }
                     }
                 }
@@ -863,7 +1602,9 @@ class OxyOnDeviceRunner(context: Context) {
         }
 
         private fun stripLeadingAssistantEcho(text: String): String {
-            return text.replaceFirst(Regex("^\\s*(Assistant|Model):\\s+", RegexOption.IGNORE_CASE), "")
+            return text
+                .replaceFirst(Regex("^\\s*(Assistant|Model|Earlier reply|Reply|Answer):\\s+", RegexOption.IGNORE_CASE), "")
+                .replaceFirst(Regex("^\\s*\\[VERIFIED FACT\\]\\s*", RegexOption.IGNORE_CASE), "")
         }
 
         internal fun looksTruncatedMidReply(text: String): Boolean {

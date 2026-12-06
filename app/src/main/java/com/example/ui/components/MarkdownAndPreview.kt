@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.ConsoleMessage
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -42,11 +43,14 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -79,18 +83,22 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -115,8 +123,10 @@ internal sealed interface MarkdownBlock {
 
 internal fun parseMarkdownBlocks(rawInput: String): List<MarkdownBlock> {
     val raw = com.example.agent.OxyOnDeviceRunner.sanitizeEscapedModelOutput(rawInput)
+        .replace("\r\n", "\n")
     val result = mutableListOf<MarkdownBlock>()
-    val regex = Regex("```([A-Za-z0-9_+\\-#.]*)\\n([\\s\\S]*?)(?:```|$)")
+    // Supports ```lang\n..., ```lang  \n..., and single-line ```html <!DOCTYPE html>...
+    val regex = Regex("```[ \\t]*([A-Za-z0-9_+\\-#.]*)(?:[ \\t]*\\n|[ \\t]+(?=<|\\{|\\(|import |def |fun |function |const |let |var ))([\\s\\S]*?)(?:```|$)")
     var cursor = 0
     for (match in regex.findAll(raw)) {
         if (match.range.first > cursor) {
@@ -319,7 +329,8 @@ fun RichMarkdownContent(
     appliedPatches: Map<String, AppliedPatchSnapshot> = emptyMap(),
     onApplyPatch: (CodePatchBlock) -> Unit = {},
     onUndoPatch: (String) -> Unit = {},
-    onOpenCanvas: (language: String, code: String) -> Unit = { _, _ -> }
+    onOpenCanvas: (language: String, code: String) -> Unit = { _, _ -> },
+    isStreaming: Boolean = false
 ) {
     val palette = OxyTheme.palette
     val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
@@ -358,7 +369,8 @@ fun RichMarkdownContent(
                         onPreviewHtml = { onPreviewHtml(block.code) },
                         onOpenCanvas = { onOpenCanvas(block.language, block.code) },
                         cardIndex = idx,
-                        palette = palette
+                        palette = palette,
+                        isStreaming = isStreaming
                     )
                 }
             }
@@ -586,7 +598,14 @@ private fun MarkdownProseBlock(
 }
 
 private fun formatInlineMarkdown(line: String, palette: OxyPalette): AnnotatedString = buildAnnotatedString {
-    val tokenRegex = Regex("(\\*\\*[^*]+\\*\\*|`[^`]+`|\\*[^*]+\\*|\\[[^\\]]+\\]\\([^)]+\\))")
+    val tokenRegex = Regex("(\\*\\*[^*]+\\*\\*|`[^`]+`|\\*[^*]+\\*|\\[[^\\]]+\\]\\([^)]+\\)|https?://[^\\s)<>\\]]+)")
+    val linkStyle = TextLinkStyles(
+        style = SpanStyle(
+            color = palette.blue,
+            textDecoration = TextDecoration.Underline,
+            fontWeight = FontWeight.Medium
+        )
+    )
     var index = 0
     for (match in tokenRegex.findAll(line)) {
         if (match.range.first > index) {
@@ -614,14 +633,33 @@ private fun formatInlineMarkdown(line: String, palette: OxyPalette): AnnotatedSt
             token.startsWith("[") && token.contains("](") && token.endsWith(")") -> {
                 val closeBracket = token.indexOf("](")
                 val label = token.substring(1, closeBracket)
-                withStyle(
-                    SpanStyle(
-                        color = palette.blue,
-                        textDecoration = TextDecoration.Underline,
-                        fontWeight = FontWeight.Medium
-                    )
+                val targetUrl = token.substring(closeBracket + 2, token.length - 1).trim()
+                if (targetUrl.startsWith("http://", ignoreCase = true) ||
+                    targetUrl.startsWith("https://", ignoreCase = true)
                 ) {
-                    append(label)
+                    withLink(LinkAnnotation.Url(url = targetUrl, styles = linkStyle)) {
+                        append(label)
+                    }
+                } else {
+                    withStyle(
+                        SpanStyle(
+                            color = palette.blue,
+                            textDecoration = TextDecoration.Underline,
+                            fontWeight = FontWeight.Medium
+                        )
+                    ) {
+                        append(label)
+                    }
+                }
+            }
+            token.startsWith("http://", ignoreCase = true) || token.startsWith("https://", ignoreCase = true) -> {
+                val cleanUrl = token.trimEnd('.', ',', ';')
+                val trailingPunct = token.removePrefix(cleanUrl)
+                withLink(LinkAnnotation.Url(url = cleanUrl, styles = linkStyle)) {
+                    append(cleanUrl)
+                }
+                if (trailingPunct.isNotEmpty()) {
+                    append(trailingPunct)
                 }
             }
             token.startsWith("*") && token.endsWith("*") && token.length > 2 -> {
@@ -648,9 +686,18 @@ private fun CodeStudioCard(
     onPreviewHtml: () -> Unit,
     onOpenCanvas: () -> Unit,
     cardIndex: Int,
-    palette: OxyPalette
+    palette: OxyPalette,
+    isStreaming: Boolean = false
 ) {
-    val highlighted = remember(language, code) { highlightSyntax(language, code) }
+    // Skip expensive full-buffer regex syntax highlighting while live tokens are streaming
+    // so GPU/CPU stays focused on token decoding (boosts on-device tok/s).
+    val highlighted = remember(language, code, isStreaming) {
+        if (isStreaming) {
+            AnnotatedString(code, spanStyle = SpanStyle(color = Color(0xFFE6EDF3)))
+        } else {
+            highlightSyntax(language, code)
+        }
+    }
 
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -779,7 +826,8 @@ private fun CodeStudioCard(
 fun AgentTraceAccordion(
     steps: List<AgentTraceStep>,
     isRunning: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    liveStatsBadge: String? = null
 ) {
     if (steps.isEmpty()) return
     val palette = OxyTheme.palette
@@ -794,37 +842,62 @@ fun AgentTraceAccordion(
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
                 .clickable { expanded = !expanded }
                 .padding(vertical = 4.dp)
                 .testTag("agent_trace_toggle"),
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            if (isRunning) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(13.dp),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                if (isRunning) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(13.dp),
+                        color = palette.green,
+                        strokeWidth = 1.8.dp
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
+                Text(
+                    text = if (isRunning) {
+                        steps.lastOrNull()?.title ?: "Thinking…"
+                    } else {
+                        "Thought for $durationLabel"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
                     color = palette.textSecondary,
-                    strokeWidth = 1.8.dp
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (expanded) "Hide reasoning trace" else "Show reasoning trace",
+                    tint = palette.textTertiary,
+                    modifier = Modifier.size(18.dp)
+                )
             }
-            Text(
-                text = if (isRunning) {
-                    steps.lastOrNull()?.title ?: "Thinking…"
-                } else {
-                    "Thought for $durationLabel"
-                },
-                style = MaterialTheme.typography.labelMedium,
-                color = palette.textSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Spacer(modifier = Modifier.width(4.dp))
-            Icon(
-                imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                contentDescription = if (expanded) "Hide reasoning trace" else "Show reasoning trace",
-                tint = palette.textSecondary,
-                modifier = Modifier.size(18.dp)
-            )
+
+            if (!liveStatsBadge.isNullOrBlank()) {
+                Spacer(modifier = Modifier.width(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = palette.surface,
+                    border = BorderStroke(1.dp, palette.borderSubtle)
+                ) {
+                    Text(
+                        text = liveStatsBadge,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
         }
 
         AnimatedVisibility(
@@ -832,21 +905,17 @@ fun AgentTraceAccordion(
             enter = expandVertically(animationSpec = spring()),
             exit = shrinkVertically(animationSpec = spring())
         ) {
-            Row(
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = palette.surface,
+                border = BorderStroke(1.dp, palette.borderSubtle),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 4.dp, bottom = 6.dp)
+                    .padding(top = 6.dp, bottom = 4.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .padding(start = 4.dp, end = 12.dp)
-                        .width(2.dp)
-                        .height((steps.size * 34).dp.coerceAtLeast(36.dp))
-                        .background(palette.border)
-                )
                 Column(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                     steps.forEach { step ->
                         Row(
@@ -858,8 +927,8 @@ fun AgentTraceAccordion(
                                     modifier = Modifier
                                         .padding(top = 3.dp)
                                         .size(11.dp),
-                                    color = palette.textSecondary,
-                                    strokeWidth = 1.5.dp
+                                    color = palette.green,
+                                    strokeWidth = 1.6.dp
                                 )
                                 TraceStepStatus.DONE -> Icon(
                                     imageVector = Icons.Rounded.Check,
@@ -882,16 +951,25 @@ fun AgentTraceAccordion(
                             Column(modifier = Modifier.weight(1f)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
                                         text = step.title,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = palette.textPrimary
+                                        color = palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
                                     )
                                     if (step.durationMs > 0L) {
+                                        Spacer(modifier = Modifier.width(8.dp))
                                         Text(
-                                            text = "${step.durationMs}ms",
+                                            text = if (step.durationMs >= 1000L) {
+                                                String.format(Locale.US, "%.1fs", step.durationMs / 1000f)
+                                            } else {
+                                                "${step.durationMs}ms"
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = palette.textTertiary
                                         )
@@ -972,8 +1050,10 @@ fun CitedSourcesRow(
 }
 
 internal object OxyWebViewRuntime {
+    // Hardware acceleration renders CSS backdrop-filter, SVG, transforms, and 100vh cleanly inside
+    // ModalBottomSheet; software layer is only engaged automatically if onRenderProcessGone fires.
     @Volatile
-    var preferSoftwareLayer: Boolean = true
+    var preferSoftwareLayer: Boolean = false
 
     @Volatile
     var rendererCrashCount: Int = 0
@@ -1014,16 +1094,173 @@ internal fun isAllowedHtmlPreviewUrl(url: String): Boolean {
         normalized.startsWith("blob:")
 }
 
+private data class TopLevelJsDecl(
+    val scriptIdx: Int,
+    val keywordStart: Int,
+    val keywordEnd: Int,
+    val keyword: String,
+    val identifier: String
+)
+
+internal fun sanitizeDuplicateJsDeclarations(html: String): String {
+    if (!html.contains("<script", ignoreCase = true)) return html
+    val scriptRegex = Regex("""(<script\b([^>]*)>)([\s\S]*?)(</script>)""", RegexOption.IGNORE_CASE)
+    val matches = scriptRegex.findAll(html).toList()
+    if (matches.isEmpty()) return html
+
+    fun isIdentStart(c: Char): Boolean = c.isLetter() || c == '_' || c == '$'
+    fun isIdentPart(c: Char): Boolean = c.isLetterOrDigit() || c == '_' || c == '$'
+
+    val allDecls = mutableListOf<TopLevelJsDecl>()
+    matches.forEachIndexed { scriptIdx, match ->
+        val attrs = match.groupValues[2]
+        if (attrs.contains("data-oxy-guard", ignoreCase = true) ||
+            Regex("""\bsrc\s*=""", RegexOption.IGNORE_CASE).containsMatchIn(attrs)
+        ) {
+            return@forEachIndexed
+        }
+        val body = match.groupValues[3]
+        var i = 0
+        val n = body.length
+        var braceDepth = 0
+        var parenDepth = 0
+        while (i < n) {
+            val ch = body[i]
+            // Skip line comments
+            if (ch == '/' && i + 1 < n && body[i + 1] == '/') {
+                i += 2
+                while (i < n && body[i] != '\n') i++
+                continue
+            }
+            // Skip block comments
+            if (ch == '/' && i + 1 < n && body[i + 1] == '*') {
+                i += 2
+                while (i + 1 < n && !(body[i] == '*' && body[i + 1] == '/')) i++
+                i = (i + 2).coerceAtMost(n)
+                continue
+            }
+            // Skip single, double, and template string literals
+            if (ch == '\'' || ch == '"' || ch == '`') {
+                val quote = ch
+                i++
+                while (i < n) {
+                    if (body[i] == '\\') {
+                        i += 2
+                    } else if (body[i] == quote) {
+                        i++
+                        break
+                    } else {
+                        i++
+                    }
+                }
+                continue
+            }
+            when (ch) {
+                '{' -> {
+                    braceDepth++
+                    i++
+                    continue
+                }
+                '}' -> {
+                    if (braceDepth > 0) braceDepth--
+                    i++
+                    continue
+                }
+                '(' -> {
+                    parenDepth++
+                    i++
+                    continue
+                }
+                ')' -> {
+                    if (parenDepth > 0) parenDepth--
+                    i++
+                    continue
+                }
+            }
+            if (braceDepth == 0 && parenDepth == 0 && isIdentStart(ch)) {
+                val prevChar = if (i > 0) body[i - 1] else ' '
+                val wordStart = i
+                while (i < n && isIdentPart(body[i])) i++
+                val word = body.substring(wordStart, i)
+                if (prevChar != '.' && !isIdentPart(prevChar) &&
+                    word in setOf("let", "const", "var", "function", "class")
+                ) {
+                    var j = i
+                    while (j < n && body[j].isWhitespace()) j++
+                    if (word == "function" && j < n && body[j] == '*') {
+                        j++
+                        while (j < n && body[j].isWhitespace()) j++
+                    }
+                    if (j < n && isIdentStart(body[j])) {
+                        val identStart = j
+                        while (j < n && isIdentPart(body[j])) j++
+                        val identName = body.substring(identStart, j)
+                        allDecls.add(
+                            TopLevelJsDecl(
+                                scriptIdx = scriptIdx,
+                                keywordStart = wordStart,
+                                keywordEnd = wordStart + word.length,
+                                keyword = word,
+                                identifier = identName
+                            )
+                        )
+                    }
+                }
+                continue
+            }
+            i++
+        }
+    }
+
+    val duplicatedIdents = allDecls
+        .groupingBy { it.identifier }
+        .eachCount()
+        .filterValues { it >= 2 }
+        .keys
+    if (duplicatedIdents.isEmpty()) return html
+
+    val editsByScript = allDecls
+        .filter { it.identifier in duplicatedIdents && (it.keyword == "let" || it.keyword == "const") }
+        .groupBy { it.scriptIdx }
+    if (editsByScript.isEmpty()) return html
+
+    val out = StringBuilder(html.length)
+    var lastEnd = 0
+    matches.forEachIndexed { scriptIdx, match ->
+        out.append(html, lastEnd, match.range.first)
+        val edits = editsByScript[scriptIdx]
+        if (edits.isNullOrEmpty()) {
+            out.append(match.value)
+        } else {
+            val openTag = match.groupValues[1]
+            val closeTag = match.groupValues[4]
+            val bodySb = StringBuilder(match.groupValues[3])
+            edits.sortedByDescending { it.keywordStart }.forEach { decl ->
+                bodySb.replace(decl.keywordStart, decl.keywordEnd, "var")
+            }
+            out.append(openTag)
+            out.append(bodySb)
+            out.append(closeTag)
+        }
+        lastEnd = match.range.last + 1
+    }
+    out.append(html, lastEnd, html.length)
+    return out.toString()
+}
+
 internal fun buildSafeHtmlPreviewDocument(rawHtml: String): String {
     val sanitized = rawHtml.replace("\u0000", "").take(512_000).trim()
     if (sanitized.isEmpty()) {
         return "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head><body style=\"font-family:sans-serif;padding:16px;color:#333;\"><p>Empty HTML snippet.</p></body></html>"
     }
 
-    // Strip external relative stylesheet/script tags that cannot resolve inside an offline sandbox WebView
-    val cleanedExternalRefs = sanitized
-        .replace(Regex("""<link[^>]+rel=["']?stylesheet["']?[^>]*>""", RegexOption.IGNORE_CASE), "")
-        .replace(Regex("""<script[^>]+src=["'][^"']+["'][^>]*>\s*</script>""", RegexOption.IGNORE_CASE), "")
+    // First run structural repair (fixes unclosed <style> before <body>, broken external refs, duplicate JS decls)
+    val structurallyRepaired = com.example.agent.OxyCodeStudioEngine.repairHtmlDocument(sanitized)
+    val cleanedExternalRefs = sanitizeDuplicateJsDeclarations(
+        structurallyRepaired
+            .replace(Regex("""<link[^>]+rel=["']?stylesheet["']?[^>]*>""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""<script[^>]+src=["'][^"']+["'][^>]*>\s*</script>""", RegexOption.IGNORE_CASE), "")
+    )
 
     val hasInlineStyle = cleanedExternalRefs.contains("<style", ignoreCase = true)
     val fallbackCss = """
@@ -1039,16 +1276,71 @@ internal fun buildSafeHtmlPreviewDocument(rawHtml: String): String {
         </style>
     """.trimIndent()
 
-    val lower = cleanedExternalRefs.lowercase(Locale.US)
-    if (lower.startsWith("<!doctype") || lower.startsWith("<html")) {
-        return if (!hasInlineStyle) {
-            if (cleanedExternalRefs.contains("</head>", ignoreCase = true)) {
-                cleanedExternalRefs.replaceFirst(Regex("</head>", RegexOption.IGNORE_CASE), "$fallbackCss\n</head>")
-            } else {
-                cleanedExternalRefs.replaceFirst(Regex("<body", RegexOption.IGNORE_CASE), "<head>$fallbackCss</head><body")
+    val errorOverlayScript = """
+        <script data-oxy-guard>
+        (function(){
+          function showErr(msg){
+            var box=document.getElementById('oxy-js-err');
+            if(!box){
+              box=document.createElement('div');
+              box.id='oxy-js-err';
+              box.style.cssText='position:fixed;left:8px;right:8px;bottom:8px;z-index:99999;background:#7f1d1d;color:#fecaca;font:12px/1.4 monospace;padding:8px 10px;border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,.4);word-break:break-word;';
+              (document.body||document.documentElement).appendChild(box);
             }
-        } else {
-            cleanedExternalRefs
+            box.textContent='Error: '+msg;
+          }
+          window.addEventListener('error',function(e){if(e&&e.message)showErr(e.message);});
+          window.addEventListener('unhandledrejection',function(e){if(e&&e.reason){var m=String(e.reason);showErr(m);console.error(m);}});
+          function checkBlank(){
+            var b=document.body;
+            if(!b){console.error('HTML document is missing a <body> section.');return;}
+            var text=(b.innerText||'').trim();
+            var media=b.querySelectorAll('button,input,textarea,select,canvas,svg,img,table,form');
+            var hasVisibleMedia=false;
+            for(var i=0;i<media.length;i++){
+              var r=media[i].getBoundingClientRect();
+              if(r.width>2&&r.height>2){hasVisibleMedia=true;break;}
+            }
+            if(!text&&!hasVisibleMedia){
+              var msg='Preview rendered blank — HTML body is empty or truncated.';
+              showErr(msg);
+              console.error(msg);
+            }
+          }
+          if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',function(){setTimeout(checkBlank,350);});}
+          else{setTimeout(checkBlank,350);}
+        })();
+        </script>
+    """.trimIndent()
+
+    val lower = cleanedExternalRefs.lowercase(Locale.US)
+    val isFullDoc = lower.startsWith("<!doctype") || lower.startsWith("<html") ||
+        (lower.contains("<html") && lower.contains("<body"))
+    if (isFullDoc) {
+        val headInjections = buildString {
+            if (!lower.contains("name=\"viewport\"") && !lower.contains("name='viewport'")) {
+                appendLine("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">")
+            }
+            if (!hasInlineStyle) {
+                appendLine(fallbackCss)
+            }
+            append(errorOverlayScript)
+        }.trim()
+        return when {
+            cleanedExternalRefs.contains("</head>", ignoreCase = true) ->
+                com.example.agent.OxyCodeStudioEngine.insertBeforeFirstTag(
+                    cleanedExternalRefs,
+                    Regex("</head>", RegexOption.IGNORE_CASE),
+                    "$headInjections\n"
+                )
+            cleanedExternalRefs.contains("<body", ignoreCase = true) ->
+                com.example.agent.OxyCodeStudioEngine.insertBeforeFirstTag(
+                    cleanedExternalRefs,
+                    Regex("<body", RegexOption.IGNORE_CASE),
+                    "<head>\n$headInjections\n</head>\n"
+                )
+            else ->
+                "$headInjections\n$cleanedExternalRefs"
         }
     }
     return """
@@ -1061,6 +1353,7 @@ internal fun buildSafeHtmlPreviewDocument(rawHtml: String): String {
         <style>
         svg { max-width: 100%; height: auto; display: block; }
         </style>
+        $errorOverlayScript
         </head>
         <body>
         $cleanedExternalRefs
@@ -1075,7 +1368,8 @@ internal fun buildSafeHtmlPreviewDocument(rawHtml: String): String {
 fun LiveHtmlPreviewSheet(
     htmlContent: String,
     onDismiss: () -> Unit,
-    onCopiedHtml: () -> Unit
+    onCopiedHtml: () -> Unit,
+    onAutoFixError: ((String) -> Unit)? = null
 ) {
     val palette = OxyTheme.palette
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1085,6 +1379,7 @@ fun LiveHtmlPreviewSheet(
     var renderCrashed by remember { mutableStateOf(false) }
     var useSoftwareLayer by remember { mutableStateOf(OxyWebViewRuntime.preferSoftwareLayer) }
     var showSourceFallback by remember { mutableStateOf(false) }
+    var capturedJsError by remember(reloadKey, safeHtml) { mutableStateOf<String?>(null) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1114,11 +1409,18 @@ fun LiveHtmlPreviewSheet(
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
+                        onClick = { showSourceFallback = !showSourceFallback }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Code,
+                            contentDescription = if (showSourceFallback) "Show live preview" else "View HTML source",
+                            tint = if (showSourceFallback) palette.accentCta else palette.textSecondary
+                        )
+                    }
+                    IconButton(
                         onClick = {
                             showSourceFallback = false
                             renderCrashed = false
-                            useSoftwareLayer = true
-                            OxyWebViewRuntime.preferSoftwareLayer = true
                             reloadKey++
                         }
                     ) {
@@ -1157,17 +1459,20 @@ fun LiveHtmlPreviewSheet(
 
             Box(
                 modifier = Modifier
-                    .fillMaxSize()
+                    .weight(1f)
+                    .fillMaxWidth()
                     .background(if (renderCrashed || showSourceFallback) palette.bg else Color.White)
             ) {
                 when {
                     showSourceFallback -> {
-                        val scrollState = rememberScrollState()
+                        val hScroll = rememberScrollState()
+                        val vScroll = rememberScrollState()
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
+                                .verticalScroll(vScroll)
                                 .padding(16.dp)
-                                .horizontalScroll(scrollState)
+                                .horizontalScroll(hScroll)
                         ) {
                             Text(
                                 text = "HTML Source View",
@@ -1260,13 +1565,13 @@ fun LiveHtmlPreviewSheet(
                                             if (useSoftwareLayer) View.LAYER_TYPE_SOFTWARE else View.LAYER_TYPE_HARDWARE,
                                             null
                                         )
+                                        setBackgroundColor(android.graphics.Color.parseColor("#090D16"))
                                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                             setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                                             settings.safeBrowsingEnabled = false
                                         }
                                         settings.javaScriptEnabled = true
                                         settings.domStorageEnabled = true
-                                        settings.databaseEnabled = false
                                         settings.allowFileAccess = false
                                         settings.allowContentAccess = false
                                         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
@@ -1275,11 +1580,23 @@ fun LiveHtmlPreviewSheet(
                                         settings.mediaPlaybackRequiresUserGesture = true
                                         settings.cacheMode = WebSettings.LOAD_NO_CACHE
                                         settings.useWideViewPort = true
-                                        settings.loadWithOverviewMode = true
+                                        settings.loadWithOverviewMode = false
                                         settings.builtInZoomControls = true
                                         settings.displayZoomControls = false
 
-                                        webChromeClient = WebChromeClient()
+                                        webChromeClient = object : WebChromeClient() {
+                                            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                                                if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                                                    val rawMsg = consoleMessage.message()?.trim().orEmpty()
+                                                    if (rawMsg.isNotBlank() && capturedJsError == null) {
+                                                        val lineNo = consoleMessage.lineNumber()
+                                                        val formatted = if (lineNo > 0) "$rawMsg (line $lineNo)" else rawMsg
+                                                        post { capturedJsError = formatted.take(220) }
+                                                    }
+                                                }
+                                                return super.onConsoleMessage(consoleMessage)
+                                            }
+                                        }
                                         webViewClient = object : WebViewClient() {
                                             override fun shouldOverrideUrlLoading(
                                                 view: WebView?,
@@ -1341,6 +1658,55 @@ fun LiveHtmlPreviewSheet(
                                 },
                                 modifier = Modifier.fillMaxSize()
                             )
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = capturedJsError != null && onAutoFixError != null) {
+                val errText = capturedJsError.orEmpty()
+                Surface(
+                    color = palette.red.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, palette.red.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = "JavaScript error",
+                            tint = palette.red,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = errText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = { onAutoFixError?.invoke(errText) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = palette.accentCta,
+                                contentColor = palette.onAccentCta
+                            ),
+                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier.testTag("preview_autofix_js_error_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text("Fix with OXY", style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 }

@@ -13,15 +13,31 @@ import com.example.agent.OxyAiEngine
 import com.example.agent.OxyBrowserUrlSanitizer
 import com.example.agent.OxyDiffPatchEngine
 import com.example.agent.OxyLocalModelManager
+import com.example.agent.OxyMasterPromptArchitect
 import com.example.agent.OxyMediaCache
+import com.example.agent.OxyProjectFolder
+import com.example.agent.OxyProjectWorkspaceManager
+import com.example.agent.OxyPromptUnderstanding
+import com.example.agent.OxyWebDevIdeaRecipe
+import com.example.agent.GeminiSideBrainState
+import com.example.agent.OxyGeminiSideBrain
 import com.example.agent.PatchApplyResult
+import com.example.agent.ProjectSaveSummary
+import com.example.agent.ResearchBrowserPane
 import com.example.agent.ResearchBrowserState
 import com.example.agent.ResearchPageEntry
 import com.example.agent.ResearchPageStatus
+import com.example.agent.SideBrainResult
 import com.example.agent.SingleTurnResponseGuard
 import android.content.Context
+import com.example.core.OxyApiServerRuntime
+import com.example.core.OxyApiServerState
+import com.example.core.OxyBackgroundTaskRuntime
 import com.example.core.OxyLocationService
 import com.example.core.OxyNetworkMonitor
+import com.example.core.OxyRemoteApiClient
+import com.example.core.OxyRemoteModelInfo
+import com.example.core.OxyServerPingResult
 import com.example.core.UserLocationFix
 import com.example.data.OxyDataRepository
 import com.example.data.OxySettingsRepository
@@ -42,6 +58,7 @@ import com.example.data.model.OxyBuiltInDefaults
 import com.example.data.model.OxyOpenSourceModelSpec
 import com.example.data.model.OxySettings
 import com.example.data.model.OxyThemeMode
+import com.example.data.model.OxyTokenUsageStats
 import com.example.data.model.OxyToolMode
 import com.example.data.model.PromptTemplate
 import com.example.data.model.TraceStepStatus
@@ -130,6 +147,25 @@ data class PendingLocationRequest(
     val statusMessage: String? = null
 )
 
+enum class ActiveTaskConflictTrigger {
+    NEW_CHAT,
+    SEND_IN_NEW_CHAT
+}
+
+data class ActiveTaskPopupState(
+    val runningConversationId: String,
+    val runningConversationTitle: String,
+    val engineLabel: String,
+    val trigger: ActiveTaskConflictTrigger,
+    val pendingPromptToSend: String? = null
+)
+
+data class RemotePairUiState(
+    val isPairing: Boolean = false,
+    val statusMessage: String? = null,
+    val isError: Boolean = false
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class OxyAgentViewModel(
     private val firestoreRepository: OxyDataRepository,
@@ -138,8 +174,13 @@ class OxyAgentViewModel(
     private val aiEngine: OxyAiEngine = OxyAiEngine(),
     private val localModelManager: OxyLocalModelManager? = null,
     private val mediaCache: OxyMediaCache? = null,
-    private val networkMonitor: OxyNetworkMonitor? = null
+    private val networkMonitor: OxyNetworkMonitor? = null,
+    private val projectWorkspaceManager: OxyProjectWorkspaceManager? = null,
+    private val appContext: Context? = null
 ) : ViewModel() {
+
+    private val taskScope get() = if (appContext != null) OxyBackgroundTaskRuntime.scope else viewModelScope
+    private val geminiSideBrain by lazy { OxyGeminiSideBrain() }
 
     private val _selectedConversationId = MutableStateFlow<String?>(null)
     val selectedConversationId: StateFlow<String?> = _selectedConversationId.asStateFlow()
@@ -147,7 +188,8 @@ class OxyAgentViewModel(
     private val _composerState = MutableStateFlow(ComposerState())
     val composerState: StateFlow<ComposerState> = _composerState.asStateFlow()
 
-    private val _streamingDraft = MutableStateFlow<StreamingDraft?>(null)
+    private val _streamingDraft: MutableStateFlow<StreamingDraft?> =
+        if (appContext != null) OxyBackgroundTaskRuntime.streamingDraft else MutableStateFlow(null)
     val streamingDraft: StateFlow<StreamingDraft?> =
         combine(_streamingDraft, _selectedConversationId) { draft, selectedId ->
             if (draft != null && draft.conversationId == selectedId) draft else null
@@ -177,14 +219,45 @@ class OxyAgentViewModel(
     private val _pendingLocationRequest = MutableStateFlow<PendingLocationRequest?>(null)
     val pendingLocationRequest: StateFlow<PendingLocationRequest?> = _pendingLocationRequest.asStateFlow()
 
+    private val _activeTaskPopup = MutableStateFlow<ActiveTaskPopupState?>(null)
+    val activeTaskPopup: StateFlow<ActiveTaskPopupState?> = _activeTaskPopup.asStateFlow()
+
     private val _userLocationFix = MutableStateFlow<UserLocationFix?>(null)
     val userLocationFix: StateFlow<UserLocationFix?> = _userLocationFix.asStateFlow()
+
+    private val _projects = MutableStateFlow<List<OxyProjectFolder>>(emptyList())
+    val projects: StateFlow<List<OxyProjectFolder>> = _projects.asStateFlow()
+
+    private val _activeProject = MutableStateFlow<OxyProjectFolder?>(null)
+    val activeProject: StateFlow<OxyProjectFolder?> = _activeProject.asStateFlow()
+
+    private val _focusedProjectFilePath = MutableStateFlow<String?>(null)
+    val focusedProjectFilePath: StateFlow<String?> = _focusedProjectFilePath.asStateFlow()
+
+    private val _isProjectWorkspaceOpen = MutableStateFlow(false)
+    val isProjectWorkspaceOpen: StateFlow<Boolean> = _isProjectWorkspaceOpen.asStateFlow()
+
+    private val _lastProjectSaveUndo = MutableStateFlow<ProjectSaveSummary?>(null)
+    val lastProjectSaveUndo: StateFlow<ProjectSaveSummary?> = _lastProjectSaveUndo.asStateFlow()
+
+    private val _projectPreviewHtml = MutableStateFlow<String?>(null)
+    val projectPreviewHtml: StateFlow<String?> = _projectPreviewHtml.asStateFlow()
 
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 10)
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
-    private var activeGenerationJob: Job? = null
-    private var activeDownloadJob: Job? = null
+    private var localGenerationJob: Job? = null
+    private var localDownloadJob: Job? = null
+    private var activeGenerationJob: Job?
+        get() = if (appContext != null) OxyBackgroundTaskRuntime.activeGenerationJob else localGenerationJob
+        set(value) {
+            if (appContext != null) OxyBackgroundTaskRuntime.activeGenerationJob = value else localGenerationJob = value
+        }
+    private var activeDownloadJob: Job?
+        get() = if (appContext != null) OxyBackgroundTaskRuntime.activeDownloadJob else localDownloadJob
+        set(value) {
+            if (appContext != null) OxyBackgroundTaskRuntime.activeDownloadJob = value else localDownloadJob = value
+        }
     private var activeTurnGuard: SingleTurnResponseGuard? = null
 
     val isOnline: StateFlow<Boolean> = networkMonitor?.isOnline
@@ -196,13 +269,38 @@ class OxyAgentViewModel(
     val modelDownloadProgress: StateFlow<ModelDownloadProgress?> =
         localModelManager?.downloadProgress ?: MutableStateFlow<ModelDownloadProgress?>(null).asStateFlow()
 
+    private val _settingsLoaded = MutableStateFlow(false)
+    val settingsLoaded: StateFlow<Boolean> = _settingsLoaded.asStateFlow()
+
     val settings: StateFlow<OxySettings> = settingsRepository.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), OxySettings())
 
+    val tokenUsage: StateFlow<OxyTokenUsageStats> = settingsRepository.tokenUsageFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), OxyTokenUsageStats())
+
+    val apiServerState: StateFlow<OxyApiServerState> = OxyApiServerRuntime.state
+
+    private val _remotePairState = MutableStateFlow(RemotePairUiState())
+    val remotePairState: StateFlow<RemotePairUiState> = _remotePairState.asStateFlow()
+
+    private val _remotePingResult = MutableStateFlow<OxyServerPingResult?>(null)
+    val remotePingResult: StateFlow<OxyServerPingResult?> = _remotePingResult.asStateFlow()
+
+    private val _isPingingRemote = MutableStateFlow(false)
+    val isPingingRemote: StateFlow<Boolean> = _isPingingRemote.asStateFlow()
+
+    private val _remoteHostModels = MutableStateFlow<List<OxyRemoteModelInfo>>(emptyList())
+    val remoteHostModels: StateFlow<List<OxyRemoteModelInfo>> = _remoteHostModels.asStateFlow()
+
+    private val _isSwitchingRemoteModel = MutableStateFlow(false)
+    val isSwitchingRemoteModel: StateFlow<Boolean> = _isSwitchingRemoteModel.asStateFlow()
+
     val hasReadyOfflineModel: StateFlow<Boolean> =
         combine(settings, installedLocalModels) { cfg, installed ->
-            cfg.onDeviceModelPath.isNotBlank() &&
-                installed.any { it.absolutePath == cfg.onDeviceModelPath }
+            cfg.isRemoteServerConfigured || (
+                cfg.onDeviceModelPath.isNotBlank() &&
+                    installed.any { it.absolutePath == cfg.onDeviceModelPath }
+                )
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), false)
 
     val conversationsState: StateFlow<DataLoadState<List<Conversation>>> =
@@ -262,15 +360,140 @@ class OxyAgentViewModel(
 
     init {
         refreshStorageStats()
+        refreshProjects()
         viewModelScope.launch {
-            val saved = settingsRepository.settingsFlow.first()
+            val saved = runCatching { settingsRepository.settingsFlow.first() }.getOrDefault(OxySettings())
             _composerState.update { it.copy(deepThinkEnabled = saved.deepThinkEnabled) }
             val fileName = saved.onDeviceModelPath.substringAfterLast('/')
             if (OxyOpenSourceModelSpec.isDeprecatedSmallModelFileName(fileName)) {
-                val fallback = localModelManager?.installedModels?.value?.firstOrNull()?.absolutePath.orEmpty()
+                val fallback = localModelManager?.installedModels?.value
+                    ?.firstOrNull { !OxyOpenSourceModelSpec.isDeprecatedSmallModelFileName(it.fileName) }
+                    ?.absolutePath
+                    .orEmpty()
                 settingsRepository.updateOnDeviceModelPath(fallback)
             }
+            val ensuredApiKey = saved.apiServerKey.ifBlank {
+                OxyApiServerRuntime.generateSecureApiKey().also {
+                    settingsRepository.updateApiServerKey(it)
+                }
+            }
+            if (saved.localDeviceId.isBlank()) {
+                settingsRepository.updateLocalDeviceId(OxyApiServerRuntime.generateDeviceId())
+            }
+            val savedPairedRaw = runCatching { settingsRepository.pairedDevicesJsonFlow.first() }.getOrDefault("")
+            OxyApiServerRuntime.restorePairedDevices(
+                devices = OxyApiServerRuntime.deserializePairedDevices(savedPairedRaw),
+                onChanged = { updatedList ->
+                    taskScope.launch {
+                        settingsRepository.updatePairedDevicesJson(
+                            OxyApiServerRuntime.serializePairedDevices(updatedList)
+                        )
+                    }
+                }
+            )
+            OxyApiServerRuntime.syncConfig(
+                apiKey = ensuredApiKey,
+                port = saved.apiServerPort,
+                requireApproval = saved.apiRequireApproval
+            )
+            _settingsLoaded.value = true
         }
+        // Silently warm the user's real live location on startup so EVERY prompt has location ready immediately
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { warmUserLocationSilently() }
+        }
+    }
+
+    private suspend fun fetchAndEnrichGpsLocation(ctx: Context): UserLocationFix? {
+        val rawFix = OxyLocationService.fetchCurrentLocation(ctx) ?: return null
+        val areaLabel = runCatching {
+            kotlinx.coroutines.withTimeoutOrNull(2_000L) {
+                agentTools.reverseGeocodeArea(rawFix.latitude, rawFix.longitude)
+            }.orEmpty()
+        }.getOrDefault("")
+            .ifBlank {
+                runCatching {
+                    OxyLocationService.reverseGeocodeWithDeviceGeocoder(ctx, rawFix.latitude, rawFix.longitude)
+                }.getOrDefault("")
+            }
+        return rawFix.copy(label = areaLabel)
+    }
+
+    private suspend fun warmUserLocationSilently() {
+        val ctx = appContext
+        if (ctx != null && OxyLocationService.hasLocationPermission(ctx) && OxyLocationService.isLocationEnabled(ctx)) {
+            val gpsFix = fetchAndEnrichGpsLocation(ctx)
+            if (gpsFix != null) {
+                _userLocationFix.value = gpsFix
+                return
+            }
+        }
+        if (isOnline.value && _userLocationFix.value == null) {
+            val ipFix = kotlinx.coroutines.withTimeoutOrNull(2_500L) {
+                agentTools.lookupApproxLocationByIp()
+            }
+            if (ipFix != null && _userLocationFix.value == null) {
+                _userLocationFix.value = ipFix
+            }
+        }
+    }
+
+    private suspend fun resolveUserLocationForTurn(
+        explicitFix: UserLocationFix?,
+        needsExactGps: Boolean
+    ): UserLocationFix? {
+        if (explicitFix != null) return explicitFix
+        val cached = _userLocationFix.value
+        if (cached != null && !cached.isApproximate && cached.isFresh(5 * 60 * 1000L)) {
+            return cached
+        }
+        val ctx = appContext
+        if (ctx != null && OxyLocationService.hasLocationPermission(ctx) && OxyLocationService.isLocationEnabled(ctx)) {
+            val timeoutMs = if (needsExactGps) 4_500L else 1_600L
+            val freshGps = runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { fetchAndEnrichGpsLocation(ctx) }
+            }.getOrNull()
+            if (freshGps != null) {
+                _userLocationFix.value = freshGps
+                return freshGps
+            }
+            // Keep refreshing in background so the next turn has instant GPS
+            viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    fetchAndEnrichGpsLocation(ctx)?.let { _userLocationFix.value = it }
+                }
+            }
+            // Reuse slightly older GPS fix (up to 30 min) rather than dropping location
+            if (cached != null && !cached.isApproximate && cached.isFresh(30 * 60 * 1000L)) {
+                return cached
+            }
+        }
+        if (cached != null && cached.isFresh(15 * 60 * 1000L)) {
+            return cached
+        }
+        if (isOnline.value) {
+            val ipFix = runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(1_800L) { agentTools.lookupApproxLocationByIp() }
+            }.getOrNull()
+            if (ipFix != null) {
+                if (_userLocationFix.value == null || _userLocationFix.value?.isApproximate == true) {
+                    _userLocationFix.value = ipFix
+                }
+                return ipFix
+            }
+        }
+        return cached
+    }
+
+    override fun onCleared() {
+        runCatching { networkMonitor?.unregister() }
+        // Keep active AI generations and model downloads alive when the user minimizes or closes the app!
+        if (appContext == null) {
+            activeGenerationJob?.cancel()
+            activeDownloadJob?.cancel()
+            runCatching { aiEngine.shutdown() }
+        }
+        super.onCleared()
     }
 
     private fun unwrapFirestoreFlowError(error: Throwable, fallback: String): DataLoadState.Error {
@@ -364,19 +587,383 @@ class OxyAgentViewModel(
 
     // --- CONVERSATION MANAGEMENT ---
 
+    private fun resolveConversationTitle(conversationId: String): String {
+        val list = (conversationsState.value as? DataLoadState.Success)?.data.orEmpty()
+        return list.firstOrNull { it.id == conversationId }
+            ?.title
+            ?.takeIf { it.isNotBlank() }
+            ?: "Previous chat"
+    }
+
+    private fun clearStreamingDraft(completedConvId: String? = null) {
+        val prev = _streamingDraft.value
+        _streamingDraft.value = null
+        if (prev == null || _activeTaskPopup.value?.runningConversationId == prev.conversationId) {
+            _activeTaskPopup.value = null
+        }
+        if (!completedConvId.isNullOrBlank() && _selectedConversationId.value != completedConvId) {
+            val title = resolveConversationTitle(completedConvId)
+            _snackbarEvents.tryEmit("Old task finished in \"$title\"")
+        }
+    }
+
+    val backgroundActiveTask: StateFlow<ActiveTaskPopupState?> =
+        combine(_streamingDraft, _selectedConversationId, conversationsState) { draft, selectedId, convs ->
+            val runningId = draft?.conversationId?.takeIf { it.isNotBlank() }
+            if (draft != null && draft.active && shouldWarnActiveBackgroundTask(true, runningId, selectedId) && runningId != null) {
+                val title = (convs as? DataLoadState.Success)?.data
+                    ?.firstOrNull { it.id == runningId }
+                    ?.title
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "Previous chat"
+                ActiveTaskPopupState(
+                    runningConversationId = runningId,
+                    runningConversationTitle = title,
+                    engineLabel = draft.engineLabel,
+                    trigger = ActiveTaskConflictTrigger.NEW_CHAT
+                )
+            } else {
+                null
+            }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), null)
+
+    fun dismissActiveTaskPopup() {
+        _activeTaskPopup.value = null
+    }
+
+    fun returnToRunningTaskChat() {
+        val targetId = _activeTaskPopup.value?.runningConversationId
+            ?: _streamingDraft.value?.conversationId
+        _activeTaskPopup.value = null
+        if (!targetId.isNullOrBlank()) {
+            _selectedConversationId.value = targetId
+            _followUpSuggestions.value = emptyList()
+            _composerState.update { it.copy(errorMessage = null, missingModelRequired = false) }
+        }
+    }
+
+    fun stopOldTaskAndContinue() {
+        val pendingPrompt = _activeTaskPopup.value?.pendingPromptToSend
+        _activeTaskPopup.value = null
+        stopStreaming()
+        if (!pendingPrompt.isNullOrBlank()) {
+            if (_composerState.value.text.isBlank()) {
+                _composerState.update { it.copy(text = pendingPrompt) }
+            }
+            sendMessage()
+        } else {
+            _snackbarEvents.tryEmit("Old task stopped — ready for your new chat")
+        }
+    }
+
     fun startNewChat() {
-        // Do not abort active background generation for prior chat
+        // Keep active background generation safe, switch to new chat, and warn user if old task is still working
+        val activeDraft = _streamingDraft.value
+        val previousSelectedId = _selectedConversationId.value?.takeIf { it.isNotBlank() }
+        val isStillWorking = activeDraft?.active == true || activeGenerationJob?.isActive == true
+        val runningConvId = activeDraft?.conversationId?.takeIf { it.isNotBlank() } ?: previousSelectedId
+
         _selectedConversationId.value = null
+        _activeProject.value = null
+        _focusedProjectFilePath.value = null
         _followUpSuggestions.value = emptyList()
         _composerState.update { it.copy(errorMessage = null, lastFailedPrompt = null, missingModelRequired = false) }
+
+        if (shouldWarnActiveBackgroundTask(isStillWorking, runningConvId, targetConversationId = null) && runningConvId != null) {
+            _activeTaskPopup.value = ActiveTaskPopupState(
+                runningConversationId = runningConvId,
+                runningConversationTitle = resolveConversationTitle(runningConvId),
+                engineLabel = activeDraft?.engineLabel?.ifBlank { settings.value.activeModelDisplayName }
+                    ?: settings.value.activeModelDisplayName,
+                trigger = ActiveTaskConflictTrigger.NEW_CHAT
+            )
+        }
     }
 
     fun selectConversation(conversationId: String) {
         if (_selectedConversationId.value != conversationId) {
             // Do not abort active background generation for prior chat
             _selectedConversationId.value = conversationId
+            if (_activeTaskPopup.value?.runningConversationId == conversationId) {
+                _activeTaskPopup.value = null
+            }
             _followUpSuggestions.value = emptyList()
+            _focusedProjectFilePath.value = null
             _composerState.update { it.copy(errorMessage = null, missingModelRequired = false) }
+            viewModelScope.launch {
+                val linked = projectWorkspaceManager?.findProjectForConversation(conversationId)
+                _activeProject.value = linked
+            }
+        }
+    }
+
+    // --- ON-DEVICE PROJECT WORKSPACE ACTIONS ---
+
+    fun refreshProjects() {
+        val manager = projectWorkspaceManager ?: return
+        viewModelScope.launch {
+            val all = manager.listProjects()
+            _projects.value = all
+            val activeId = _activeProject.value?.id
+            if (activeId != null) {
+                _activeProject.value = all.firstOrNull { it.id == activeId }
+            }
+        }
+    }
+
+    fun openProjectWorkspace(projectId: String? = null) {
+        viewModelScope.launch {
+            val manager = projectWorkspaceManager
+            if (manager != null) {
+                val all = manager.listProjects()
+                _projects.value = all
+                if (projectId != null) {
+                    _activeProject.value = all.firstOrNull { it.id == projectId }
+                } else if (_activeProject.value == null && all.isNotEmpty()) {
+                    val convId = _selectedConversationId.value
+                    _activeProject.value = all.firstOrNull { it.linkedConversationId == convId } ?: all.first()
+                }
+            }
+            _isProjectWorkspaceOpen.value = true
+        }
+    }
+
+    fun closeProjectWorkspace() {
+        _isProjectWorkspaceOpen.value = false
+    }
+
+    fun selectActiveProject(projectId: String?) {
+        if (projectId == null) {
+            _activeProject.value = null
+            _focusedProjectFilePath.value = null
+            _snackbarEvents.tryEmit("Detached project folder from chat")
+            return
+        }
+        val manager = projectWorkspaceManager ?: return
+        viewModelScope.launch {
+            val convId = _selectedConversationId.value
+            val loaded = if (!convId.isNullOrBlank()) {
+                manager.linkProjectToConversation(projectId, convId)
+            } else {
+                manager.getProject(projectId)
+            }
+            if (loaded != null) {
+                _activeProject.value = loaded
+                _focusedProjectFilePath.value = null
+                _projects.value = manager.listProjects()
+                _snackbarEvents.tryEmit("Active project: ${loaded.name}")
+            }
+        }
+    }
+
+    fun createProjectFolder(name: String, description: String = "", template: String = "web") {
+        val manager = projectWorkspaceManager ?: return
+        viewModelScope.launch {
+            val starterFiles = when (template) {
+                "web" -> mapOf(
+                    "index.html" to """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${name.trim().ifBlank { "OXY App" }}</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="card">
+    <h1>${name.trim().ifBlank { "OXY App" }}</h1>
+    <p id="status">Ready to build with OXY AI.</p>
+    <button id="actionBtn">Run Action</button>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>""",
+                    "styles.css" to """* { box-sizing: border-box; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: #0f172a;
+  color: #f8fafc;
+  padding: 16px;
+}
+.card {
+  width: 100%;
+  max-width: 380px;
+  background: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 18px;
+  padding: 20px;
+}
+button {
+  width: 100%;
+  padding: 14px;
+  border: none;
+  border-radius: 12px;
+  background: #10a37f;
+  color: #fff;
+  font-size: 1rem;
+  font-weight: 600;
+  cursor: pointer;
+}""",
+                    "app.js" to """const statusEl = document.getElementById('status');
+const actionBtn = document.getElementById('actionBtn');
+let clicks = 0;
+actionBtn.addEventListener('click', () => {
+  clicks += 1;
+  statusEl.textContent = 'Clicked ' + clicks + ' time(s)';
+});"""
+                )
+                "python" -> mapOf(
+                    "main.py" to "# ${name.trim().ifBlank { "OXY Project" }}\n\ndef main():\n    print(\"Hello from OXY Project Workspace\")\n\nif __name__ == \"__main__\":\n    main()\n"
+                )
+                "kotlin" -> mapOf(
+                    "Main.kt" to "// ${name.trim().ifBlank { "OXY Project" }}\n\nfun main() {\n    println(\"Hello from OXY Project Workspace\")\n}\n"
+                )
+                else -> emptyMap()
+            }
+            val created = manager.createProject(
+                name = name,
+                description = description,
+                linkedConversationId = _selectedConversationId.value,
+                initialFiles = starterFiles
+            )
+            _activeProject.value = created
+            _focusedProjectFilePath.value = null
+            _projects.value = manager.listProjects()
+            _snackbarEvents.tryEmit("Created folder '${created.name}' (${created.files.size} files)")
+        }
+    }
+
+    fun renameProjectFolder(projectId: String, newName: String) {
+        val manager = projectWorkspaceManager ?: return
+        viewModelScope.launch {
+            val updated = manager.renameProject(projectId, newName)
+            if (updated != null) {
+                if (_activeProject.value?.id == projectId) _activeProject.value = updated
+                _projects.value = manager.listProjects()
+                _snackbarEvents.tryEmit("Project renamed to '${updated.name}'")
+            }
+        }
+    }
+
+    fun deleteProjectFolder(projectId: String) {
+        val manager = projectWorkspaceManager ?: return
+        viewModelScope.launch {
+            if (manager.deleteProject(projectId)) {
+                val all = manager.listProjects()
+                _projects.value = all
+                if (_activeProject.value?.id == projectId) {
+                    _activeProject.value = all.firstOrNull()
+                    _focusedProjectFilePath.value = null
+                }
+                _snackbarEvents.tryEmit("Project folder deleted")
+            }
+        }
+    }
+
+    fun saveProjectFile(projectId: String, relativePath: String, content: String) {
+        val manager = projectWorkspaceManager ?: return
+        viewModelScope.launch {
+            val updated = manager.saveFile(projectId, relativePath, content)
+            if (updated != null) {
+                if (_activeProject.value?.id == projectId) _activeProject.value = updated
+                _projects.value = manager.listProjects()
+                _snackbarEvents.tryEmit("Saved $relativePath")
+            } else {
+                _snackbarEvents.tryEmit("Invalid file path: $relativePath")
+            }
+        }
+    }
+
+    fun deleteProjectFile(projectId: String, relativePath: String) {
+        val manager = projectWorkspaceManager ?: return
+        viewModelScope.launch {
+            val updated = manager.deleteFile(projectId, relativePath)
+            if (updated != null) {
+                if (_activeProject.value?.id == projectId) _activeProject.value = updated
+                if (_focusedProjectFilePath.value == relativePath) _focusedProjectFilePath.value = null
+                _projects.value = manager.listProjects()
+                _snackbarEvents.tryEmit("Deleted $relativePath")
+            }
+        }
+    }
+
+    fun undoLastAiProjectEdit() {
+        val manager = projectWorkspaceManager ?: return
+        val undo = _lastProjectSaveUndo.value ?: return
+        viewModelScope.launch {
+            val restored = manager.restoreSnapshots(undo.projectId, undo.previousFileContents)
+            if (restored != null) {
+                if (_activeProject.value?.id == restored.id) _activeProject.value = restored
+                _projects.value = manager.listProjects()
+                _lastProjectSaveUndo.value = null
+                _snackbarEvents.tryEmit("Restored previous version of ${undo.projectName}")
+            }
+        }
+    }
+
+    fun openProjectLivePreview(projectId: String? = null) {
+        val manager = projectWorkspaceManager ?: return
+        val target = if (projectId != null) {
+            _projects.value.firstOrNull { it.id == projectId } ?: _activeProject.value
+        } else {
+            _activeProject.value
+        }
+        if (target == null) {
+            _snackbarEvents.tryEmit("Select a project folder first")
+            return
+        }
+        val bundled = manager.buildBundledProjectHtml(target)
+        if (bundled == null) {
+            _snackbarEvents.tryEmit("No HTML or SVG entry file found in ${target.name}")
+            return
+        }
+        _isProjectWorkspaceOpen.value = false
+        _projectPreviewHtml.value = bundled
+    }
+
+    fun closeProjectLivePreview() {
+        _projectPreviewHtml.value = null
+    }
+
+    fun exportProjectBundleText(projectId: String? = null): String? {
+        val manager = projectWorkspaceManager ?: return null
+        val target = if (projectId != null) {
+            _projects.value.firstOrNull { it.id == projectId } ?: _activeProject.value
+        } else {
+            _activeProject.value
+        } ?: return null
+        return manager.exportProjectAsBundleText(target)
+    }
+
+    fun focusFileAndAskAi(projectId: String, relativePath: String?, prefillPrompt: String = "", sendImmediately: Boolean = false) {
+        viewModelScope.launch {
+            val manager = projectWorkspaceManager
+            val target = if (manager != null) manager.getProject(projectId) else _activeProject.value
+            if (target != null) {
+                _activeProject.value = target
+            }
+            _focusedProjectFilePath.value = relativePath
+            _isProjectWorkspaceOpen.value = false
+            if (prefillPrompt.isNotBlank()) {
+                _composerState.update {
+                    it.copy(
+                        text = prefillPrompt,
+                        selectedToolMode = OxyToolMode.AUTO,
+                        errorMessage = null,
+                        missingModelRequired = false
+                    )
+                }
+                if (sendImmediately) {
+                    sendMessage()
+                }
+            } else if (!relativePath.isNullOrBlank()) {
+                _snackbarEvents.tryEmit("OXY focused on $relativePath — tell it what to improve")
+            }
         }
     }
 
@@ -435,7 +1022,7 @@ class OxyAgentViewModel(
                     appendLine("> ${msg.attachmentSummary}")
                     appendLine()
                 }
-                appendLine(msg.content)
+                appendLine(msg.activeBranch()?.content ?: msg.content)
                 appendLine()
             }
         }
@@ -539,7 +1126,8 @@ class OxyAgentViewModel(
             .filter { it.role == "assistant" }
 
         for (target in candidateTargets) {
-            when (val res = OxyDiffPatchEngine.applyPatchToMessage(target.content, patch)) {
+            val targetContent = target.activeBranch()?.content ?: target.content
+            when (val res = OxyDiffPatchEngine.applyPatchToMessage(targetContent, patch)) {
                 is PatchApplyResult.Success -> {
                     val patchKey = "${sourceAssistantMsgId}_${patch.id}"
                     viewModelScope.launch {
@@ -575,8 +1163,9 @@ class OxyAgentViewModel(
             val patchedCanvas = OxyDiffPatchEngine.applyPatchToCode(openCanvas.editedCode, patch)
             if (patchedCanvas != null) {
                 val targetMsg = messages.firstOrNull { it.id == openCanvas.messageId }
-                val updatedMsgText = if (targetMsg != null) {
-                    OxyDiffPatchEngine.replaceCodeBlockInMessage(targetMsg.content, openCanvas.editedCode, patchedCanvas)
+                val targetActiveText = targetMsg?.let { it.activeBranch()?.content ?: it.content }
+                val updatedMsgText = if (targetActiveText != null) {
+                    OxyDiffPatchEngine.replaceCodeBlockInMessage(targetActiveText, openCanvas.editedCode, patchedCanvas)
                 } else null
                 val patchKey = "${sourceAssistantMsgId}_${patch.id}"
                 viewModelScope.launch {
@@ -584,7 +1173,7 @@ class OxyAgentViewModel(
                         firestoreRepository.updateMessageContent(convId, targetMsg.id, updatedMsgText)
                     }
                     _appliedPatches.update {
-                        it + (patchKey to AppliedPatchSnapshot(openCanvas.messageId, targetMsg?.content ?: openCanvas.editedCode))
+                        it + (patchKey to AppliedPatchSnapshot(openCanvas.messageId, targetActiveText ?: openCanvas.editedCode))
                     }
                     _activeCanvas.value = openCanvas.copy(
                         originalCode = patchedCanvas,
@@ -634,8 +1223,9 @@ class OxyAgentViewModel(
         val convId = _selectedConversationId.value ?: return
         val messages = (messagesState.value as? DataLoadState.Success)?.data.orEmpty()
         val targetMsg = messages.firstOrNull { it.id == canvas.messageId } ?: return
+        val targetContent = targetMsg.activeBranch()?.content ?: targetMsg.content
         val updatedContent = OxyDiffPatchEngine.replaceCodeBlockInMessage(
-            messageContent = targetMsg.content,
+            messageContent = targetContent,
             oldCode = canvas.originalCode,
             newCode = canvas.editedCode
         )
@@ -684,6 +1274,7 @@ class OxyAgentViewModel(
             }
             cur.copy(
                 isOpen = true,
+                activePane = ResearchBrowserPane.BROWSER,
                 watchLiveEnabled = enableWatchLive ?: cur.watchLiveEnabled,
                 currentUrl = targetUrl,
                 pageTitle = title?.takeIf { it.isNotBlank() } ?: cur.pageTitle,
@@ -691,6 +1282,332 @@ class OxyAgentViewModel(
                 errorMessage = null,
                 navigationNonce = cur.navigationNonce + 1L
             )
+        }
+    }
+
+    fun openGeminiSideBrain() {
+        _researchBrowserState.update { cur ->
+            cur.copy(
+                isOpen = true,
+                activePane = ResearchBrowserPane.SIDE_BRAIN,
+                sideBrain = cur.sideBrain.copy(hasUnreadResult = false)
+            )
+        }
+    }
+
+    fun selectResearchBrowserPane(pane: ResearchBrowserPane) {
+        _researchBrowserState.update { cur ->
+            cur.copy(
+                activePane = pane,
+                sideBrain = if (pane == ResearchBrowserPane.SIDE_BRAIN) {
+                    cur.sideBrain.copy(hasUnreadResult = false)
+                } else {
+                    cur.sideBrain
+                }
+            )
+        }
+    }
+
+    fun toggleGeminiSideBrain(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.updateGeminiSideBrainEnabled(enabled)
+            if (!enabled) {
+                stopGeminiSideBrain()
+                _snackbarEvents.tryEmit("Gemini Side Brain paused (100% local mode)")
+            } else {
+                _snackbarEvents.tryEmit("Gemini Side Brain enabled in background AI Browser")
+            }
+        }
+    }
+
+    fun stopGeminiSideBrain() {
+        OxyBackgroundTaskRuntime.activeSideBrainJob?.cancel()
+        OxyBackgroundTaskRuntime.activeSideBrainJob = null
+        OxyBackgroundTaskRuntime.finishTask(appContext, "side_brain")
+        _researchBrowserState.update { cur ->
+            cur.copy(
+                isAiBrowsing = false,
+                sideBrain = cur.sideBrain.copy(
+                    isRunning = false,
+                    statusText = "Stopped"
+                )
+            )
+        }
+    }
+
+    fun runGeminiSideBrainMission(
+        goal: String,
+        includeCurrentPage: Boolean = true,
+        forceWebBrowse: Boolean = false,
+        keepInBackground: Boolean = false
+    ) {
+        val cleanGoal = goal.trim()
+        if (cleanGoal.isBlank()) {
+            _snackbarEvents.tryEmit("Enter a topic, URL, or coding goal for Gemini Side Brain.")
+            return
+        }
+        if (!isOnline.value) {
+            _researchBrowserState.update { cur ->
+                cur.copy(
+                    activePane = ResearchBrowserPane.SIDE_BRAIN,
+                    sideBrain = cur.sideBrain.copy(
+                        isRunning = false,
+                        activeGoal = cleanGoal,
+                        statusText = "Offline",
+                        errorMessage = "Device is offline. Reconnect to run Gemini Side Brain."
+                    )
+                )
+            }
+            return
+        }
+
+        val currentBrowser = _researchBrowserState.value
+        if (keepInBackground) {
+            _researchBrowserState.update { it.copy(isOpen = false) }
+            _snackbarEvents.tryEmit("Gemini Side Brain running in background…")
+        }
+
+        launchSideBrainJob(
+            goal = cleanGoal,
+            currentUrl = if (includeCurrentPage) currentBrowser.currentUrl else null,
+            currentTitle = if (includeCurrentPage) currentBrowser.pageTitle else null,
+            currentPageText = if (includeCurrentPage) currentBrowser.extractedPageText else "",
+            forceWebBrowse = forceWebBrowse,
+            userLocation = _userLocationFix.value?.takeIf { it.isFresh() },
+            openSideBrainPane = !keepInBackground
+        )
+    }
+
+    fun analyzeBrowserPageWithGeminiSideBrain(
+        url: String,
+        title: String,
+        domText: String,
+        customQuestion: String? = null
+    ) {
+        val cleanTitle = title.ifBlank { OxyBrowserUrlSanitizer.extractDisplayDomain(url) }
+        val mission = customQuestion?.trim()?.takeIf { it.isNotBlank() }
+            ?: "Analyze this webpage ($cleanTitle) with crisp key takeaways, important facts/numbers, and actionable insights."
+        _researchBrowserState.update { cur ->
+            cur.copy(
+                activePane = ResearchBrowserPane.SIDE_BRAIN,
+                extractedPageText = domText.take(16_000)
+            )
+        }
+        launchSideBrainJob(
+            goal = mission,
+            currentUrl = url,
+            currentTitle = cleanTitle,
+            currentPageText = domText,
+            forceWebBrowse = false,
+            userLocation = _userLocationFix.value?.takeIf { it.isFresh() },
+            openSideBrainPane = true
+        )
+    }
+
+    fun sendSideBrainOutputToChat() {
+        val sb = _researchBrowserState.value.sideBrain
+        val output = sb.displayOutput.trim()
+        if (output.isBlank()) {
+            _snackbarEvents.tryEmit("No Gemini Side Brain output ready yet.")
+            return
+        }
+        viewModelScope.launch {
+            val convId = _selectedConversationId.value ?: run {
+                val title = sb.activeGoal.ifBlank { "Gemini Side Brain" }.take(48)
+                val created = firestoreRepository.createConversation(
+                    title = title,
+                    personaId = activePersona.value.id,
+                    lastMessagePreview = output.replace("\n", " ").take(120)
+                ).getOrNull() ?: return@launch
+                _selectedConversationId.value = created
+                created
+            }
+            val modelLabel = sb.modelUsed.ifBlank { "gemini-4-hydrogen" }
+            val userPrompt = sb.activeGoal.trim()
+            if (userPrompt.isNotBlank()) {
+                val existing = (messagesState.value as? DataLoadState.Success)?.data.orEmpty()
+                val alreadyLastUser = existing.lastOrNull { it.role == "user" }
+                    ?.content?.trim().equals(userPrompt, ignoreCase = true)
+                if (!alreadyLastUser) {
+                    firestoreRepository.addMessage(
+                        conversationId = convId,
+                        role = "user",
+                        content = userPrompt,
+                        toolMode = OxyToolMode.AUTO,
+                        engineUsed = "User"
+                    )
+                }
+            }
+            val trace = listOf(
+                AgentTraceStep(
+                    title = "Gemini Side Brain",
+                    detail = "Background AI Browser • $modelLabel • ${sb.sources.size} sources",
+                    status = TraceStepStatus.DONE,
+                    durationMs = 1L
+                )
+            )
+            firestoreRepository.addMessage(
+                conversationId = convId,
+                role = "assistant",
+                content = output,
+                toolMode = OxyToolMode.AUTO,
+                engineUsed = "Gemini Side Brain • $modelLabel",
+                traceSteps = trace,
+                sources = sb.sources
+            )
+            firestoreRepository.updateConversationMeta(
+                conversationId = convId,
+                lastMessagePreview = output.replace("\n", " ").take(120)
+            )
+            _researchBrowserState.update { cur ->
+                cur.copy(
+                    isOpen = false,
+                    sideBrain = cur.sideBrain.copy(hasUnreadResult = false)
+                )
+            }
+            _snackbarEvents.tryEmit("Added Gemini Side Brain output to chat")
+        }
+    }
+
+    private fun launchSideBrainJob(
+        goal: String,
+        currentUrl: String?,
+        currentTitle: String?,
+        currentPageText: String,
+        forceWebBrowse: Boolean,
+        userLocation: UserLocationFix?,
+        openSideBrainPane: Boolean
+    ) {
+        OxyBackgroundTaskRuntime.activeSideBrainJob?.cancel()
+        val taskId = "side_brain"
+        _researchBrowserState.update { cur ->
+            cur.copy(
+                activePane = if (openSideBrainPane) ResearchBrowserPane.SIDE_BRAIN else cur.activePane,
+                sideBrain = cur.sideBrain.copy(
+                    isRunning = true,
+                    activeGoal = goal,
+                    statusText = "Starting Gemini Side Brain in background…",
+                    streamingOutput = "",
+                    errorMessage = null,
+                    hasUnreadResult = false
+                )
+            )
+        }
+
+        OxyBackgroundTaskRuntime.beginTask(
+            context = appContext,
+            taskId = taskId,
+            title = "Gemini Side Brain active",
+            detail = goal.take(64)
+        )
+
+        OxyBackgroundTaskRuntime.activeSideBrainJob = taskScope.launch {
+            try {
+                val resolvedLoc = userLocation ?: resolveUserLocationForTurn(
+                    explicitFix = _userLocationFix.value,
+                    needsExactGps = false
+                )
+                val result = geminiSideBrain.runBackgroundMission(
+                    goal = goal,
+                    agentTools = agentTools,
+                    currentBrowserUrl = currentUrl,
+                    currentBrowserTitle = currentTitle,
+                    currentBrowserText = currentPageText,
+                    userLocation = resolvedLoc,
+                    forceWebBrowse = forceWebBrowse,
+                    onStatus = { status ->
+                        OxyBackgroundTaskRuntime.updateTaskProgress(
+                            context = appContext,
+                            title = "Gemini Side Brain",
+                            detail = status
+                        )
+                        _researchBrowserState.update { cur ->
+                            cur.copy(
+                                aiActivityBanner = status,
+                                sideBrain = cur.sideBrain.copy(statusText = status)
+                            )
+                        }
+                    },
+                    onBrowserEvent = { event ->
+                        handleBrowserResearchEvent(event, autoOpenLiveBrowser = false)
+                    },
+                    onStreamText = { partial, modelName ->
+                        _researchBrowserState.update { cur ->
+                            cur.copy(
+                                sideBrain = cur.sideBrain.copy(
+                                    isRunning = true,
+                                    modelUsed = modelName,
+                                    streamingOutput = partial,
+                                    statusText = "Gemini Side Brain ($modelName) streaming…"
+                                )
+                            )
+                        }
+                    }
+                )
+
+                when (result) {
+                    is SideBrainResult.Success -> {
+                        val unread = !_researchBrowserState.value.isOpen ||
+                            _researchBrowserState.value.activePane != ResearchBrowserPane.SIDE_BRAIN
+                        _researchBrowserState.update { cur ->
+                            cur.copy(
+                                isAiBrowsing = false,
+                                aiActivityBanner = "Gemini Side Brain ready (${result.modelUsed})",
+                                sideBrain = cur.sideBrain.copy(
+                                    isRunning = false,
+                                    modelUsed = result.modelUsed,
+                                    statusText = "Ready • ${result.modelUsed}",
+                                    streamingOutput = "",
+                                    completedOutput = result.text,
+                                    sources = result.sources,
+                                    errorMessage = null,
+                                    hasUnreadResult = unread,
+                                    lastUpdatedMs = System.currentTimeMillis()
+                                )
+                            )
+                        }
+                        OxyBackgroundTaskRuntime.finishTask(
+                            context = appContext,
+                            taskId = taskId,
+                            completedTitle = "Gemini Side Brain finished",
+                            completedDetail = result.text.replace("\n", " ").take(120),
+                            notifyIfBackground = true
+                        )
+                    }
+                    is SideBrainResult.Error -> {
+                        _researchBrowserState.update { cur ->
+                            cur.copy(
+                                isAiBrowsing = false,
+                                sideBrain = cur.sideBrain.copy(
+                                    isRunning = false,
+                                    statusText = "Failed",
+                                    errorMessage = result.message,
+                                    sources = result.sources.ifEmpty { cur.sideBrain.sources },
+                                    lastUpdatedMs = System.currentTimeMillis()
+                                )
+                            )
+                        }
+                        OxyBackgroundTaskRuntime.finishTask(appContext, taskId)
+                    }
+                }
+            } catch (e: CancellationException) {
+                OxyBackgroundTaskRuntime.finishTask(appContext, taskId)
+                throw e
+            } catch (e: Exception) {
+                Log.e("OxyAgentViewModel", "Gemini Side Brain background mission failed", e)
+                _researchBrowserState.update { cur ->
+                    cur.copy(
+                        isAiBrowsing = false,
+                        sideBrain = cur.sideBrain.copy(
+                            isRunning = false,
+                            statusText = "Error",
+                            errorMessage = e.localizedMessage ?: "Gemini Side Brain failed.",
+                            lastUpdatedMs = System.currentTimeMillis()
+                        )
+                    )
+                }
+                OxyBackgroundTaskRuntime.finishTask(appContext, taskId)
+            }
         }
     }
 
@@ -852,7 +1769,10 @@ class OxyAgentViewModel(
         }
     }
 
-    private fun handleBrowserResearchEvent(event: BrowserResearchEvent) {
+    private fun handleBrowserResearchEvent(
+        event: BrowserResearchEvent,
+        autoOpenLiveBrowser: Boolean = false
+    ) {
         when (event) {
             is BrowserResearchEvent.SearchStarted -> {
                 val status = "Searching web: \"${event.query.take(48)}\""
@@ -860,12 +1780,16 @@ class OxyAgentViewModel(
                     it?.copy(isBrowsingWeb = true, browsingStatus = status)
                 }
                 _researchBrowserState.update { cur ->
+                    val shouldOpenNow = autoOpenLiveBrowser || cur.isOpen
+                    val shouldWatchLive = autoOpenLiveBrowser || cur.watchLiveEnabled
                     cur.copy(
+                        isOpen = shouldOpenNow,
+                        watchLiveEnabled = shouldWatchLive,
                         isAiBrowsing = true,
                         aiActivityBanner = status,
-                        currentUrl = if (cur.watchLiveEnabled || !cur.isOpen) event.searchUrl else cur.currentUrl,
+                        currentUrl = if (shouldWatchLive || !cur.isOpen) event.searchUrl else cur.currentUrl,
                         pageTitle = "Research: ${event.query.take(36)}",
-                        navigationNonce = if (cur.watchLiveEnabled) cur.navigationNonce + 1L else cur.navigationNonce
+                        navigationNonce = if (shouldWatchLive) cur.navigationNonce + 1L else cur.navigationNonce
                     )
                 }
             }
@@ -994,23 +1918,33 @@ class OxyAgentViewModel(
         val idx = currentMessages.indexOfFirst { it.id == assistantMessage.id }
         if (idx < 0) return
 
-        val cleanedExisting = assistantMessage.content
+        val activeExisting = assistantMessage.activeBranch()?.content ?: assistantMessage.content
+        val cleanedExisting = activeExisting
             .replace("\n\n_(Generation stopped — tap Continue to finish)_", "")
             .trimEnd()
         val priorHistory = currentMessages.subList(0, idx)
-        val continuationHistory = priorHistory + assistantMessage.copy(content = cleanedExisting)
+        val originalUserGoal = priorHistory.asReversed()
+            .firstOrNull { it.role == "user" && it.content.isNotBlank() }
+            ?.content
+            ?.trim()
+            .orEmpty()
         val currentSettings = settings.value
-        val currentPersona = activePersona.value
-        val activeMemories = (memoriesState.value as? DataLoadState.Success)?.data
-            ?.filter { it.enabled }.orEmpty()
 
         _followUpSuggestions.value = emptyList()
-        activeGenerationJob = viewModelScope.launch {
+        val bgTaskId = "continue_${assistantMessage.id}"
+        activeGenerationJob = taskScope.launch {
+            var completedReplyPreview: String? = null
+            OxyBackgroundTaskRuntime.beginTask(
+                context = appContext,
+                taskId = bgTaskId,
+                title = "OXY is finishing your reply…",
+                detail = currentSettings.activeModelDisplayName
+            )
             try {
                 val liveSteps = mutableListOf(
                     AgentTraceStep(
                         title = "Continue Reply",
-                        detail = "Resuming offline (${currentSettings.activeModelDisplayName})",
+                        detail = "Resuming from cutoff (${currentSettings.activeModelDisplayName})",
                         status = TraceStepStatus.RUNNING
                     )
                 )
@@ -1023,17 +1957,9 @@ class OxyAgentViewModel(
                     active = true
                 )
 
-                val continuePrompt =
-                    "Continue immediately from where your previous message stopped without repeating prior lines.\n\n" +
-                        "PREVIOUS ENDING:\n${cleanedExisting.takeLast(900)}"
-
-                val outcome = aiEngine.generateReplyStream(
-                    userPrompt = continuePrompt,
-                    toolMode = OxyToolMode.AUTO,
-                    toolContext = "",
-                    persona = currentPersona,
-                    activeMemories = activeMemories,
-                    recentHistory = continuationHistory,
+                val outcome = aiEngine.continueReplyStream(
+                    originalGoal = originalUserGoal,
+                    existingText = cleanedExisting,
                     settings = currentSettings,
                     onEngineNotice = { notice ->
                         liveSteps.add(AgentTraceStep(title = "Offline Engine", detail = notice, status = TraceStepStatus.DONE))
@@ -1041,15 +1967,26 @@ class OxyAgentViewModel(
                     },
                     onStatsUpdate = { tps, elapsed ->
                         _streamingDraft.update { it?.copy(tokensPerSec = tps, elapsedMs = elapsed) }
+                        val sec = String.format(java.util.Locale.US, "%.0fs", elapsed / 1000f)
+                        OxyBackgroundTaskRuntime.updateTaskProgress(
+                            context = appContext,
+                            title = "OXY is finishing your reply…",
+                            detail = "${currentSettings.activeModelDisplayName} • ${tps.toInt().coerceAtLeast(1)} tok/s • $sec"
+                        )
                     },
-                    onTokenDelta = { added ->
-                        val stitched = OxyAiEngine.mergeContinuationOverlap(cleanedExisting, added)
+                    onMergedDelta = { stitched ->
                         _streamingDraft.update { it?.copy(partialText = stitched) }
                     }
                 )
 
-                val merged = OxyAiEngine.mergeContinuationOverlap(cleanedExisting, outcome.fullText).trim()
+                val merged = outcome.fullText.trim()
+                if (outcome.inputTokens > 0 || outcome.outputTokens > 0) {
+                    runCatching {
+                        settingsRepository.recordTokenUsage(outcome.inputTokens, outcome.outputTokens)
+                    }
+                }
                 if (merged.isNotBlank()) {
+                    completedReplyPreview = merged.replace(Regex("[#*`\\n]+"), " ").trim().take(120)
                     firestoreRepository.updateMessageContent(convId, assistantMessage.id, merged)
                     firestoreRepository.updateConversationMeta(
                         conversationId = convId,
@@ -1059,24 +1996,42 @@ class OxyAgentViewModel(
                         _snackbarEvents.tryEmit("Reached context cap — tap Continue again if needed")
                     }
                 }
-                _streamingDraft.value = null
+                clearStreamingDraft(completedConvId = convId)
             } catch (e: CancellationException) {
-                _streamingDraft.value = null
+                clearStreamingDraft()
                 throw e
             } catch (e: MissingOfflineModelException) {
-                _streamingDraft.value = null
+                clearStreamingDraft()
                 _composerState.update {
                     it.copy(
                         errorMessage = e.message,
                         missingModelRequired = true
                     )
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
                 Log.e(TAG, "Continuation failed", e)
-                _streamingDraft.value = null
-                _composerState.update {
-                    it.copy(errorMessage = e.localizedMessage ?: "Failed to continue response.")
+                if (e is OutOfMemoryError) {
+                    aiEngine.releaseLoadedModelIfDifferent("")
                 }
+                clearStreamingDraft()
+                _composerState.update {
+                    it.copy(
+                        errorMessage = if (e is OutOfMemoryError) {
+                            "Device ran low on RAM while continuing. Freed model memory — retry or lower KV context in Settings."
+                        } else {
+                            e.localizedMessage ?: "Failed to continue response."
+                        }
+                    )
+                }
+            } finally {
+                OxyBackgroundTaskRuntime.finishTask(
+                    context = appContext,
+                    taskId = bgTaskId,
+                    completedTitle = if (completedReplyPreview != null) "Reply ready" else null,
+                    completedDetail = completedReplyPreview,
+                    notifyIfBackground = completedReplyPreview != null
+                )
             }
         }
     }
@@ -1085,7 +2040,8 @@ class OxyAgentViewModel(
         val draftSnapshot = _streamingDraft.value
         activeGenerationJob?.cancel()
         activeGenerationJob = null
-        _streamingDraft.value = null
+        clearStreamingDraft()
+        OxyBackgroundTaskRuntime.finishTask(appContext, "gen_${draftSnapshot?.turnId.orEmpty()}")
 
         val partial = draftSnapshot?.partialText?.trim().orEmpty()
         val convId = draftSnapshot?.conversationId.orEmpty()
@@ -1100,29 +2056,6 @@ class OxyAgentViewModel(
                     engineUsed = "${draftSnapshot?.engineLabel ?: "OXY 4.1"} • Stopped",
                     traceSteps = draftSnapshot?.traceSteps.orEmpty(),
                     sources = draftSnapshot?.sources.orEmpty()
-                )
-            }
-        }
-    }
-
-    private fun gracefullyCommitBackgroundDraft() {
-        val draftSnapshot = _streamingDraft.value ?: return
-        activeGenerationJob?.cancel()
-        activeGenerationJob = null
-        _streamingDraft.value = null
-
-        val partial = draftSnapshot.partialText.trim()
-        val convId = draftSnapshot.conversationId
-        if (convId.isNotBlank() && partial.isNotBlank()) {
-            viewModelScope.launch {
-                firestoreRepository.addMessage(
-                    conversationId = convId,
-                    role = "assistant",
-                    content = partial,
-                    toolMode = draftSnapshot.toolMode,
-                    engineUsed = draftSnapshot.engineLabel,
-                    traceSteps = draftSnapshot.traceSteps,
-                    sources = draftSnapshot.sources
                 )
             }
         }
@@ -1148,34 +2081,47 @@ class OxyAgentViewModel(
             it?.copy(isLocating = true, statusMessage = null)
         }
         viewModelScope.launch {
-            val rawFix = OxyLocationService.fetchCurrentLocation(context)
-            if (rawFix == null) {
-                val hint = if (!OxyLocationService.isLocationEnabled(context)) {
-                    "Device Location / GPS is turned off. Turn on Location or enter your area below."
-                } else {
-                    "Couldn't get a live GPS signal right now. Enter your area or city below for exact results."
+            try {
+                val appCtx = context.applicationContext
+                val rawFix = OxyLocationService.fetchCurrentLocation(appCtx)
+                if (rawFix == null) {
+                    val hint = if (!OxyLocationService.isLocationEnabled(appCtx)) {
+                        "Device Location / GPS is turned off. Turn on Location or enter your area below."
+                    } else {
+                        "Couldn't get a live GPS signal right now. Enter your area or city below for exact results."
+                    }
+                    _pendingLocationRequest.update {
+                        it?.copy(isLocating = false, statusMessage = hint)
+                    }
+                    return@launch
                 }
+                val areaLabel = agentTools.reverseGeocodeArea(rawFix.latitude, rawFix.longitude)
+                    .ifBlank { OxyLocationService.reverseGeocodeWithDeviceGeocoder(appCtx, rawFix.latitude, rawFix.longitude) }
+                val enrichedFix = rawFix.copy(label = areaLabel)
+                _userLocationFix.value = enrichedFix
+                _pendingLocationRequest.value = null
+                if (areaLabel.isNotBlank()) {
+                    _snackbarEvents.tryEmit("Location set: $areaLabel")
+                }
+                _composerState.update {
+                    it.copy(
+                        text = pending.prompt,
+                        selectedToolMode = pending.toolMode,
+                        errorMessage = null,
+                        missingModelRequired = false
+                    )
+                }
+                sendMessage(fromVoiceMode = pending.fromVoiceMode, bypassLocationCheck = true, explicitLocationFix = enrichedFix)
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+                Log.w(TAG, "GPS resolution failed cleanly", e)
                 _pendingLocationRequest.update {
-                    it?.copy(isLocating = false, statusMessage = hint)
+                    it?.copy(
+                        isLocating = false,
+                        statusMessage = "Location lookup failed. Enter your area or city below to continue."
+                    )
                 }
-                return@launch
             }
-            val areaLabel = agentTools.reverseGeocodeArea(rawFix.latitude, rawFix.longitude)
-            val enrichedFix = rawFix.copy(label = areaLabel)
-            _userLocationFix.value = enrichedFix
-            _pendingLocationRequest.value = null
-            if (areaLabel.isNotBlank()) {
-                _snackbarEvents.tryEmit("Location set: $areaLabel")
-            }
-            _composerState.update {
-                it.copy(
-                    text = pending.prompt,
-                    selectedToolMode = pending.toolMode,
-                    errorMessage = null,
-                    missingModelRequired = false
-                )
-            }
-            sendMessage(fromVoiceMode = pending.fromVoiceMode, bypassLocationCheck = true, explicitLocationFix = enrichedFix)
         }
     }
 
@@ -1183,13 +2129,19 @@ class OxyAgentViewModel(
         val pending = _pendingLocationRequest.value ?: return
         val cleanArea = areaInput.trim()
         if (cleanArea.isBlank()) return
-        val rewrittenPrompt = if (Regex("""\b(near\s+me|around\s+me|to\s+me|by\s+me|near\s+here|around\s+here|my\s+location)\b""", RegexOption.IGNORE_CASE).containsMatchIn(pending.prompt)) {
-            pending.prompt.replace(
-                Regex("""\b(near\s+me|around\s+me|to\s+me|by\s+me|near\s+here|around\s+here|my\s+location)\b""", RegexOption.IGNORE_CASE),
-                "near $cleanArea"
-            )
-        } else {
-            "${pending.prompt.trimEnd('?', '.', ' ')} near $cleanArea"
+        val selfLocRegex = Regex(
+            """\b(closest\s+to\s+me|nearest\s+to\s+me|close\s+to\s+me|near\s+to\s+me|near\s+my\s+current\s+location|around\s+my\s+current\s+location|near\s+my\s+location|around\s+my\s+location|my\s+current\s+location|current\s+location|my\s+location|in\s+my\s+area|my\s+area|this\s+area|near\s+me|around\s+me|to\s+me|by\s+me|from\s+me|near\s+here|around\s+here|from\s+here|right\s+here)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        val isWeather = OxyPromptUnderstanding.isWeatherQuery(pending.prompt)
+        val rewrittenPrompt = when {
+            isWeather -> "Weather in $cleanArea"
+            selfLocRegex.containsMatchIn(pending.prompt) -> {
+                pending.prompt.replace(selfLocRegex, "near $cleanArea")
+                    .replace(Regex("""\s{2,}"""), " ")
+                    .trim()
+            }
+            else -> "${pending.prompt.trimEnd('?', '.', ' ')} near $cleanArea"
         }
         _pendingLocationRequest.value = null
         _composerState.update {
@@ -1211,10 +2163,19 @@ class OxyAgentViewModel(
         val snap = _composerState.value
         val rawPrompt = snap.text.trim()
         if (rawPrompt.isBlank() && snap.attachedImageBitmap == null && snap.attachedDocument == null) return
-        if (_streamingDraft.value?.active == true) {
-            val draftConvId = _streamingDraft.value?.conversationId
-            if (draftConvId != null && draftConvId != _selectedConversationId.value) {
-                gracefullyCommitBackgroundDraft()
+        val activeDraft = _streamingDraft.value
+        val isStillWorking = activeDraft?.active == true || activeGenerationJob?.isActive == true
+        if (isStillWorking) {
+            val draftConvId = activeDraft?.conversationId?.takeIf { it.isNotBlank() }
+            if (shouldWarnActiveBackgroundTask(isStillWorking, draftConvId, _selectedConversationId.value) && draftConvId != null) {
+                _activeTaskPopup.value = ActiveTaskPopupState(
+                    runningConversationId = draftConvId,
+                    runningConversationTitle = resolveConversationTitle(draftConvId),
+                    engineLabel = activeDraft.engineLabel.ifBlank { settings.value.activeModelDisplayName },
+                    trigger = ActiveTaskConflictTrigger.SEND_IN_NEW_CHAT,
+                    pendingPromptToSend = rawPrompt
+                )
+                return
             } else {
                 return
             }
@@ -1236,13 +2197,18 @@ class OxyAgentViewModel(
         val attachedDoc = snap.attachedDocument
         val requestedToolMode = snap.selectedToolMode
 
-        // Google Maps-style location prompt before searching "nearest <anything>" with no city/area
-        val activeFix = explicitLocationFix ?: _userLocationFix.value?.takeIf { it.isFresh() }
+        // Ask for GPS permission ONLY when an explicit location query needs GPS AND permission/Location is not enabled yet.
+        // If permission is already granted & Location is on, fetch fresh GPS automatically without interrupting the user!
+        val activeGpsFix = explicitLocationFix ?: _userLocationFix.value?.takeIf { !it.isApproximate && it.isFresh() }
+        val canAutoFetchGps = appContext != null &&
+            OxyLocationService.hasLocationPermission(appContext) &&
+            OxyLocationService.isLocationEnabled(appContext)
         if (!bypassLocationCheck &&
             isOnline.value &&
             attachedImage == null &&
             attachedDoc == null &&
-            activeFix == null &&
+            activeGpsFix == null &&
+            !canAutoFetchGps &&
             agentTools.needsUserLocationForPrompt(finalPrompt, priorMessages)
         ) {
             _pendingLocationRequest.value = PendingLocationRequest(
@@ -1252,6 +2218,7 @@ class OxyAgentViewModel(
             )
             return
         }
+        val activeFix = activeGpsFix ?: _userLocationFix.value?.takeIf { it.isFresh(15 * 60 * 1000L) }
 
         val attachmentSummary = buildList {
             if (attachedImage != null) add("Image attached")
@@ -1271,7 +2238,7 @@ class OxyAgentViewModel(
             )
         }
 
-        activeGenerationJob = viewModelScope.launch {
+        activeGenerationJob = taskScope.launch {
             try {
                 var convId = _selectedConversationId.value
                 val isFirstTurn = convId.isNullOrBlank() || priorMessages.isEmpty()
@@ -1322,7 +2289,7 @@ class OxyAgentViewModel(
                     userLocation = activeFix
                 )
             } catch (e: CancellationException) {
-                _streamingDraft.value = null
+                clearStreamingDraft()
                 throw e
             }
         }
@@ -1338,7 +2305,7 @@ class OxyAgentViewModel(
         targetBranchMessage: ChatMessage? = null
     ) {
         _followUpSuggestions.value = emptyList()
-        activeGenerationJob = viewModelScope.launch {
+        activeGenerationJob = taskScope.launch {
             runAgentGenerationInternal(
                 convId = convId,
                 finalPrompt = finalPrompt,
@@ -1374,13 +2341,47 @@ class OxyAgentViewModel(
         val turnId = UUID.randomUUID().toString()
         val turnGuard = SingleTurnResponseGuard(turnId)
         activeTurnGuard = turnGuard
+        val bgTaskId = "gen_$turnId"
+        var completedReplyPreview: String? = null
+
+        OxyBackgroundTaskRuntime.beginTask(
+            context = appContext,
+            taskId = bgTaskId,
+            title = "OXY is generating…",
+            detail = "${currentSettings.activeModelDisplayName} • ${finalPrompt.take(56)}"
+        )
 
         try {
+            val needsExactLocation = agentTools.needsUserLocationForPrompt(finalPrompt, priorMessages)
+            val resolvedUserLocation = resolveUserLocationForTurn(
+                explicitFix = userLocation,
+                needsExactGps = needsExactLocation
+            )
+            val locBadge = resolvedUserLocation?.label?.takeIf { it.isNotBlank() }
+
+            // Auto-launch Gemini Side Brain in the background AI Browser while local OXY runs
+            if (currentSettings.geminiSideBrainEnabled &&
+                isOnline.value &&
+                OxyGeminiSideBrain.shouldAutoRunSideBrainForChatPrompt(finalPrompt) &&
+                OxyBackgroundTaskRuntime.activeSideBrainJob?.isActive != true
+            ) {
+                launchSideBrainJob(
+                    goal = finalPrompt,
+                    currentUrl = null,
+                    currentTitle = null,
+                    currentPageText = "",
+                    forceWebBrowse = requestedToolMode == OxyToolMode.SEARCH || requestedToolMode == OxyToolMode.DEEP_RESEARCH,
+                    userLocation = resolvedUserLocation,
+                    openSideBrainPane = false
+                )
+            }
+
             val liveSteps = mutableListOf(
                 AgentTraceStep(
                     title = "Offline Setup",
                     detail = buildString {
                         append("${currentPersona.name} • ${currentSettings.activeModelDisplayName} • ${activeMemories.size} memories")
+                        if (!locBadge.isNullOrBlank()) append(" • $locBadge")
                         if (deepThinkActive) append(" • Deep Think")
                     },
                     status = TraceStepStatus.DONE,
@@ -1408,6 +2409,31 @@ class OxyAgentViewModel(
                 _streamingDraft.update { it?.copy(traceSteps = liveSteps.toList()) }
             }
 
+            val allMemories = (memoriesState.value as? DataLoadState.Success)?.data.orEmpty()
+            if (targetBranchMessage == null) {
+                val autoFacts = com.example.agent.OxySmartMemoryEngine.extractCandidateFacts(
+                    userPrompt = finalPrompt,
+                    existingMemories = allMemories
+                )
+                if (autoFacts.isNotEmpty()) {
+                    viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        autoFacts.forEach { cand ->
+                            firestoreRepository.addMemory(cand.fact, cand.category)
+                        }
+                    }
+                    upsertTraceStep(
+                        AgentTraceStep(
+                            title = "Smart Memory",
+                            detail = "Auto-saved: ${autoFacts.joinToString("; ") { it.fact }}",
+                            status = TraceStepStatus.DONE,
+                            durationMs = 3L
+                        )
+                    )
+                    _snackbarEvents.tryEmit("Remembered: ${autoFacts.first().fact.take(64)}")
+                }
+            }
+
+            val explicitBrowserCmd = OxyPromptUnderstanding.isExplicitBrowserOpenCommand(finalPrompt)
             val toolResult = agentTools.executeTools(
                 prompt = finalPrompt,
                 requestedMode = requestedToolMode,
@@ -1415,8 +2441,9 @@ class OxyAgentViewModel(
                 attachedDocument = attachedDoc,
                 isOnline = isOnline.value,
                 recentHistory = priorMessages,
-                userLocation = userLocation,
-                onBrowserEvent = { event -> handleBrowserResearchEvent(event) },
+                userLocation = resolvedUserLocation,
+                attachedImage = attachedImage,
+                onBrowserEvent = { event -> handleBrowserResearchEvent(event, autoOpenLiveBrowser = explicitBrowserCmd) },
                 onTraceUpdate = { step -> upsertTraceStep(step) }
             )
 
@@ -1428,27 +2455,83 @@ class OxyAgentViewModel(
             }
 
             val genStart = System.currentTimeMillis()
-            val verifiedLocalReply = toolResult.directVerifiedReply?.takeIf {
-                it.isNotBlank() && attachedImage == null && attachedDoc == null && !deepThinkActive
+            val directLocationReply = if (attachedImage == null && attachedDoc == null && !deepThinkActive &&
+                toolResult.directVerifiedReply.isNullOrBlank()
+            ) {
+                OxyPromptUnderstanding.tryBuildDirectLocationReply(finalPrompt, resolvedUserLocation)
+            } else {
+                null
             }
+            val directUtilityReply = if (attachedImage == null && attachedDoc == null && !deepThinkActive &&
+                toolResult.directVerifiedReply.isNullOrBlank() && directLocationReply == null
+            ) {
+                OxyPromptUnderstanding.tryBuildDirectUtilityReply(finalPrompt)
+            } else {
+                null
+            }
+            val verifiedDirectReply = toolResult.directVerifiedReply?.takeIf {
+                it.isNotBlank() && attachedImage == null && attachedDoc == null && !deepThinkActive
+            } ?: directLocationReply ?: directUtilityReply
+            val verifiedBadge = toolResult.directVerifiedLabel
+                ?: when {
+                    directLocationReply != null -> "Live Location"
+                    directUtilityReply != null -> "Exact Solver"
+                    else -> "Live Verified"
+                }
 
-            val outcome = if (verifiedLocalReply != null) {
+            val outcome = if (verifiedDirectReply != null) {
                 if (!turnGuard.isCompleted() && activeTurnGuard?.turnId == turnId) {
-                    _streamingDraft.update { it?.copy(partialText = verifiedLocalReply) }
+                    _streamingDraft.update { it?.copy(partialText = verifiedDirectReply) }
+                }
+                val stepTitle = when (verifiedBadge) {
+                    "Live Weather" -> "Verified Weather Synthesis"
+                    "Live FX" -> "Verified Currency Conversion"
+                    "Live Location" -> "Verified Device Location"
+                    "Exact Solver" -> "Exact Utility Solver"
+                    else -> "Verified Place Synthesis"
+                }
+                val stepDetail = when (verifiedBadge) {
+                    "Live Weather" -> "Fetched live Open-Meteo temperature & 3-day forecast"
+                    "Live FX" -> "Calculated exact exchange rate from live FX feed"
+                    "Live Location" -> "Resolved live coordinates (${locBadge ?: "GPS"})"
+                    "Exact Solver" -> "Computed exact verified answer deterministically"
+                    else -> "Assembled exact km distances & map links from live search"
                 }
                 upsertTraceStep(
                     AgentTraceStep(
-                        title = "Verified Place Synthesis",
-                        detail = "Assembled exact km distances & map links from live search",
+                        title = stepTitle,
+                        detail = stepDetail,
                         status = TraceStepStatus.DONE,
                         durationMs = (System.currentTimeMillis() - genStart).coerceAtLeast(1L)
                     )
                 )
                 com.example.agent.GenerationOutcome(
-                    fullText = verifiedLocalReply,
-                    engineUsedLabel = "${currentSettings.activeModelDisplayName} • Live Maps"
+                    fullText = verifiedDirectReply,
+                    engineUsedLabel = "${currentSettings.activeModelDisplayName} • $verifiedBadge"
                 )
             } else {
+                val currentProject = _activeProject.value
+                val isGreetingTurn = OxyDiffPatchEngine.isSimpleGreetingOrAck(finalPrompt)
+                val activeProjectContext = if (currentProject != null && !isGreetingTurn) {
+                    val maxProjectChars = ((currentSettings.contextLength * 1.4f).toInt()).coerceIn(2200, 6800)
+                    upsertTraceStep(
+                        AgentTraceStep(
+                            title = "Project Workspace",
+                            detail = "Loaded ${currentProject.files.size} saved file(s) from ${currentProject.name}",
+                            status = TraceStepStatus.DONE,
+                            durationMs = 5L
+                        )
+                    )
+                    OxyProjectWorkspaceManager.buildCompactProjectContext(
+                        project = currentProject,
+                        userPrompt = finalPrompt,
+                        focusedFilePath = _focusedProjectFilePath.value,
+                        maxChars = maxProjectChars
+                    )
+                } else {
+                    null
+                }
+
                 upsertTraceStep(
                     AgentTraceStep(
                         title = if (deepThinkActive) "Deep Think Inference" else "On-Device Inference",
@@ -1467,6 +2550,8 @@ class OxyAgentViewModel(
                     settings = currentSettings,
                     deepThinkEnabled = deepThinkActive,
                     turnId = turnId,
+                    activeProjectContext = activeProjectContext,
+                    userLocation = resolvedUserLocation,
                     onEngineNotice = { notice ->
                         upsertTraceStep(
                             AgentTraceStep(
@@ -1479,6 +2564,12 @@ class OxyAgentViewModel(
                     onStatsUpdate = { tps, elapsed ->
                         if (!turnGuard.isCompleted()) {
                             _streamingDraft.update { it?.copy(tokensPerSec = tps, elapsedMs = elapsed) }
+                            val sec = String.format(java.util.Locale.US, "%.0fs", elapsed / 1000f)
+                            OxyBackgroundTaskRuntime.updateTaskProgress(
+                                context = appContext,
+                                title = "OXY is generating…",
+                                detail = "${currentSettings.activeModelDisplayName} • ${tps.toInt().coerceAtLeast(1)} tok/s • $sec"
+                            )
                         }
                     },
                     onTokenDelta = { accumulated ->
@@ -1491,25 +2582,115 @@ class OxyAgentViewModel(
 
             // Single-turn completion flag check: guarantee only one finalized commit per turn
             if (!turnGuard.tryMarkCompleted()) {
-                _streamingDraft.value = null
+                clearStreamingDraft()
                 return
             }
 
             val genElapsed = System.currentTimeMillis() - genStart
-            val finalAnswer = outcome.fullText.trim()
+            val rawAnswer = outcome.fullText.trim()
+            val finalAnswer = if (rawAnswer.isBlank() && toolResult.toolContext.isNotBlank()) {
+                OxyAiEngine.buildFallbackFromLiveFacts(toolResult.toolContext).orEmpty()
+            } else {
+                rawAnswer
+            }
             if (finalAnswer.isBlank()) {
                 throw IllegalStateException("Offline model returned an empty response. Try adjusting temperature or re-asking.")
             }
 
-            if (verifiedLocalReply == null) {
-                upsertTraceStep(
-                    AgentTraceStep(
-                        title = if (deepThinkActive) "Deep Think Inference" else "On-Device Inference",
-                        detail = "Completed via ${outcome.engineUsedLabel}",
-                        status = TraceStepStatus.DONE,
-                        durationMs = genElapsed
+            if (outcome.inputTokens > 0 || outcome.outputTokens > 0) {
+                runCatching {
+                    settingsRepository.recordTokenUsage(outcome.inputTokens, outcome.outputTokens)
+                }
+            }
+
+            // Auto-save AI code edits directly into the active Project Folder (or auto-create a folder for new builds)
+            val workspaceMgr = projectWorkspaceManager
+            if (workspaceMgr != null && verifiedDirectReply == null) {
+                val existingProject = _activeProject.value
+                if (existingProject != null) {
+                    val fileActions = OxyProjectWorkspaceManager.parseProjectFileActions(
+                        markdown = finalAnswer,
+                        existingFiles = existingProject.files,
+                        focusedFilePath = _focusedProjectFilePath.value
                     )
+                    if (fileActions.isNotEmpty()) {
+                        val saveSummary = workspaceMgr.applyActionsToProject(existingProject.id, fileActions)
+                        if (saveSummary != null && saveSummary.totalTouched > 0) {
+                            _lastProjectSaveUndo.value = saveSummary
+                            _focusedProjectFilePath.value = null
+                            val refreshed = workspaceMgr.getProject(existingProject.id)
+                            _activeProject.value = refreshed
+                            _projects.value = workspaceMgr.listProjects()
+                            val touchedLabel = (saveSummary.savedFiles + saveSummary.patchedFiles).distinct().joinToString(", ")
+                            liveSteps.add(
+                                AgentTraceStep(
+                                    title = "Project Saved",
+                                    detail = "Saved $touchedLabel in ${saveSummary.projectName}",
+                                    status = TraceStepStatus.DONE,
+                                    durationMs = 8L
+                                )
+                            )
+                            _snackbarEvents.tryEmit("Saved to ${saveSummary.projectName}: $touchedLabel")
+                        }
+                    }
+                } else if (OxyProjectWorkspaceManager.shouldAutoCreateProjectForPrompt(finalPrompt, finalAnswer)) {
+                    val initialActions = OxyProjectWorkspaceManager.parseProjectFileActions(
+                        markdown = finalAnswer,
+                        existingFiles = emptyList()
+                    )
+                    if (initialActions.isNotEmpty()) {
+                        val masterTitle = OxyMasterPromptArchitect.distillMasterSpec(finalPrompt)?.brandOrTitle
+                        val projectName = masterTitle?.takeIf { it.isNotBlank() }
+                            ?: OxyProjectWorkspaceManager.suggestProjectNameFromPrompt(finalPrompt)
+                        val created = workspaceMgr.createProject(
+                            name = projectName,
+                            description = finalPrompt.take(180),
+                            linkedConversationId = convId
+                        )
+                        val saveSummary = workspaceMgr.applyActionsToProject(created.id, initialActions)
+                        val refreshed = workspaceMgr.getProject(created.id) ?: created
+                        _activeProject.value = refreshed
+                        _projects.value = workspaceMgr.listProjects()
+                        if (saveSummary != null && saveSummary.totalTouched > 0) {
+                            _lastProjectSaveUndo.value = saveSummary
+                            val savedList = saveSummary.savedFiles.joinToString(", ")
+                            liveSteps.add(
+                                AgentTraceStep(
+                                    title = "Project Folder Created",
+                                    detail = "Folder '${refreshed.name}' • saved $savedList",
+                                    status = TraceStepStatus.DONE,
+                                    durationMs = 10L
+                                )
+                            )
+                            _snackbarEvents.tryEmit("Created project folder '${refreshed.name}' ($savedList)")
+                        }
+                    }
+                }
+            }
+
+            if (verifiedDirectReply == null) {
+                if (outcome.reasoningTrace.isNotBlank()) {
+                    liveSteps.add(
+                        AgentTraceStep(
+                            title = "Reasoning Chain",
+                            detail = outcome.reasoningTrace,
+                            status = TraceStepStatus.DONE,
+                            durationMs = 0L
+                        )
+                    )
+                }
+                val idx = liveSteps.indexOfLast { it.title == (if (deepThinkActive) "Deep Think Inference" else "On-Device Inference") }
+                val finalInfStep = AgentTraceStep(
+                    title = if (deepThinkActive) "Deep Think Inference" else "On-Device Inference",
+                    detail = "Completed via ${outcome.engineUsedLabel}",
+                    status = TraceStepStatus.DONE,
+                    durationMs = genElapsed
                 )
+                if (idx >= 0) {
+                    liveSteps[idx] = finalInfStep
+                } else {
+                    liveSteps.add(finalInfStep)
+                }
             }
 
             val traceMaps = liveSteps.take(20).map { it.toMap() }
@@ -1570,13 +2751,14 @@ class OxyAgentViewModel(
                 _latestCompletedVoiceReply.value = assistantMsgId to finalAnswer
             }
 
-            _streamingDraft.value = null
+            completedReplyPreview = finalAnswer.replace(Regex("[#*`\\n]+"), " ").trim().take(120)
+            clearStreamingDraft(completedConvId = convId)
         } catch (e: CancellationException) {
-            _streamingDraft.value = null
+            clearStreamingDraft()
             throw e
         } catch (e: MissingOfflineModelException) {
             Log.w(TAG, "Offline model missing: ${e.message}")
-            _streamingDraft.value = null
+            clearStreamingDraft()
             _composerState.update {
                 it.copy(
                     errorMessage = e.message ?: "Download or select an offline .task model to chat.",
@@ -1584,12 +2766,16 @@ class OxyAgentViewModel(
                     missingModelRequired = true
                 )
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             Log.e(TAG, "Offline agent execution failed", e)
+            if (e is OutOfMemoryError) {
+                aiEngine.releaseLoadedModelIfDifferent("")
+            }
             val partial = _streamingDraft.value?.partialText?.trim().orEmpty()
             val draftSteps = _streamingDraft.value?.traceSteps.orEmpty()
             val draftSources = _streamingDraft.value?.sources.orEmpty()
-            _streamingDraft.value = null
+            clearStreamingDraft()
             if (partial.length >= 24) {
                 firestoreRepository.addMessage(
                     conversationId = convId,
@@ -1604,12 +2790,24 @@ class OxyAgentViewModel(
             } else {
                 _composerState.update {
                     it.copy(
-                        errorMessage = e.localizedMessage ?: "Offline model error while generating reply.",
+                        errorMessage = if (e is OutOfMemoryError) {
+                            "Device ran low on RAM loading the model. Freed memory — switch to 1B/1.5B or lower KV Context in Settings."
+                        } else {
+                            e.localizedMessage ?: "Offline model error while generating reply."
+                        },
                         lastFailedPrompt = finalPrompt,
                         missingModelRequired = false
                     )
                 }
             }
+        } finally {
+            OxyBackgroundTaskRuntime.finishTask(
+                context = appContext,
+                taskId = bgTaskId,
+                completedTitle = if (completedReplyPreview != null) "OXY reply ready" else null,
+                completedDetail = completedReplyPreview,
+                notifyIfBackground = completedReplyPreview != null
+            )
         }
     }
 
@@ -1633,36 +2831,12 @@ class OxyAgentViewModel(
         answer: String,
         toolMode: OxyToolMode
     ): List<String> {
-        val lowerAnswer = answer.lowercase()
-        val lowerPrompt = prompt.lowercase()
-        val codeLang = Regex("```([a-zA-Z0-9_+#.-]+)").find(lowerAnswer)?.groupValues?.getOrNull(1).orEmpty()
-        return when {
-            codeLang == "html" || codeLang == "htm" -> listOf(
-                "Add dark/light theme toggle",
-                "Make layout mobile responsive",
-                "Add local storage saving"
-            )
-            codeLang.isNotBlank() -> listOf(
-                "Add unit tests & edge checks",
-                "Explain how this code works",
-                "Optimize speed and readability"
-            )
-            toolMode == OxyToolMode.DEEP_RESEARCH || toolMode == OxyToolMode.SEARCH -> listOf(
-                "Summarize top takeaways",
-                "Compare options in a table",
-                "Explain in simple Hinglish"
-            )
-            lowerPrompt.length < 40 -> listOf(
-                "Give concrete examples",
-                "Turn into a short checklist",
-                "Explain in Hinglish"
-            )
-            else -> listOf(
-                "Summarize in 3 key points",
-                "Show potential edge cases",
-                "Suggest next steps"
-            )
-        }
+        return com.example.agent.OxyFollowUpEngine.buildSuggestions(
+            prompt = prompt,
+            answer = answer,
+            toolMode = toolMode,
+            hasActiveProject = _activeProject.value != null
+        )
     }
 
     // --- AGENT STUDIO: PERSONAS, TEMPLATES, MEMORIES ---
@@ -1802,6 +2976,48 @@ class OxyAgentViewModel(
         }
     }
 
+    fun updateTurboSpeedMode(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.updateTurboSpeedMode(enabled)
+            _snackbarEvents.tryEmit(
+                if (enabled) "Turbo Speed Mode ON (lean 2K GPU KV for 15+ tok/s)"
+                else "Turbo Speed Mode OFF (using full configured KV cache)"
+            )
+        }
+    }
+
+    fun updatePreferredWebUiThemeId(themeId: String) {
+        viewModelScope.launch {
+            settingsRepository.updatePreferredWebUiThemeId(themeId)
+        }
+    }
+
+    fun resetTokenUsage() {
+        viewModelScope.launch {
+            settingsRepository.resetTokenUsage()
+            _snackbarEvents.tryEmit("Token usage counters reset")
+        }
+    }
+
+    fun buildWebIdeaRecipe(idea: OxyWebDevIdeaRecipe) {
+        _isProjectWorkspaceOpen.value = false
+        viewModelScope.launch {
+            settingsRepository.updatePreferredWebUiThemeId(idea.recommendedThemeId)
+            val mgr = projectWorkspaceManager
+            if (mgr != null) {
+                val created = mgr.createProject(
+                    name = idea.title,
+                    description = idea.summary,
+                    linkedConversationId = _selectedConversationId.value.orEmpty()
+                )
+                _activeProject.value = created
+                _projects.value = mgr.listProjects()
+                _focusedProjectFilePath.value = "index.html"
+            }
+            sendQuickPrompt(idea.buildPrompt, OxyToolMode.AUTO)
+        }
+    }
+
     fun markInitialModelPickerCompleted() {
         viewModelScope.launch {
             settingsRepository.updateHasCompletedInitialModelPicker(true)
@@ -1815,18 +3031,37 @@ class OxyAgentViewModel(
             return
         }
         activeDownloadJob?.cancel()
-        activeDownloadJob = viewModelScope.launch {
-            manager.downloadModel(spec).onSuccess { installed ->
-                refreshStorageStats()
-                aiEngine.releaseLoadedModelIfDifferent(installed.absolutePath)
-                settingsRepository.updateOnDeviceModelPath(installed.absolutePath)
-                settingsRepository.updateHasCompletedInitialModelPicker(true)
-                _composerState.update { it.copy(errorMessage = null, missingModelRequired = false) }
-                _snackbarEvents.tryEmit("${spec.shortBadge} downloaded & activated offline!")
-            }.onFailure { err ->
-                if (err !is CancellationException) {
-                    _snackbarEvents.tryEmit(err.localizedMessage ?: "Model download failed")
+        val dlTaskId = "dl_${spec.id}"
+        activeDownloadJob = taskScope.launch {
+            var completedName: String? = null
+            OxyBackgroundTaskRuntime.beginTask(
+                context = appContext,
+                taskId = dlTaskId,
+                title = "Downloading ${spec.shortBadge}…",
+                detail = "Continues in background until complete"
+            )
+            try {
+                manager.downloadModel(spec).onSuccess { installed ->
+                    completedName = spec.shortBadge
+                    refreshStorageStats()
+                    aiEngine.releaseLoadedModelIfDifferent(installed.absolutePath)
+                    settingsRepository.updateOnDeviceModelPath(installed.absolutePath)
+                    settingsRepository.updateHasCompletedInitialModelPicker(true)
+                    _composerState.update { it.copy(errorMessage = null, missingModelRequired = false) }
+                    _snackbarEvents.tryEmit("${spec.shortBadge} downloaded & activated offline!")
+                }.onFailure { err ->
+                    if (err !is CancellationException) {
+                        _snackbarEvents.tryEmit(err.localizedMessage ?: "Model download failed")
+                    }
                 }
+            } finally {
+                OxyBackgroundTaskRuntime.finishTask(
+                    context = appContext,
+                    taskId = dlTaskId,
+                    completedTitle = if (completedName != null) "$completedName ready offline" else null,
+                    completedDetail = if (completedName != null) "Tap to start chatting with $completedName" else null,
+                    notifyIfBackground = completedName != null
+                )
             }
         }
     }
@@ -1838,18 +3073,37 @@ class OxyAgentViewModel(
             return
         }
         activeDownloadJob?.cancel()
-        activeDownloadJob = viewModelScope.launch {
-            manager.downloadCustomUrl(url).onSuccess { installed ->
-                refreshStorageStats()
-                aiEngine.releaseLoadedModelIfDifferent(installed.absolutePath)
-                settingsRepository.updateOnDeviceModelPath(installed.absolutePath)
-                settingsRepository.updateHasCompletedInitialModelPicker(true)
-                _composerState.update { it.copy(errorMessage = null, missingModelRequired = false) }
-                _snackbarEvents.tryEmit("Downloaded & activated ${installed.fileName}")
-            }.onFailure { err ->
-                if (err !is CancellationException) {
-                    _snackbarEvents.tryEmit(err.localizedMessage ?: "Download failed")
+        val dlTaskId = "dl_custom_${url.hashCode()}"
+        activeDownloadJob = taskScope.launch {
+            var completedName: String? = null
+            OxyBackgroundTaskRuntime.beginTask(
+                context = appContext,
+                taskId = dlTaskId,
+                title = "Downloading offline model…",
+                detail = "Continues in background until complete"
+            )
+            try {
+                manager.downloadCustomUrl(url).onSuccess { installed ->
+                    completedName = installed.fileName
+                    refreshStorageStats()
+                    aiEngine.releaseLoadedModelIfDifferent(installed.absolutePath)
+                    settingsRepository.updateOnDeviceModelPath(installed.absolutePath)
+                    settingsRepository.updateHasCompletedInitialModelPicker(true)
+                    _composerState.update { it.copy(errorMessage = null, missingModelRequired = false) }
+                    _snackbarEvents.tryEmit("Downloaded & activated ${installed.fileName}")
+                }.onFailure { err ->
+                    if (err !is CancellationException) {
+                        _snackbarEvents.tryEmit(err.localizedMessage ?: "Download failed")
+                    }
                 }
+            } finally {
+                OxyBackgroundTaskRuntime.finishTask(
+                    context = appContext,
+                    taskId = dlTaskId,
+                    completedTitle = if (completedName != null) "Model ready offline" else null,
+                    completedDetail = completedName,
+                    notifyIfBackground = completedName != null
+                )
             }
         }
     }
@@ -1862,17 +3116,27 @@ class OxyAgentViewModel(
 
     fun activateInstalledModel(model: InstalledLocalModel) {
         viewModelScope.launch {
+            if (activeGenerationJob?.isActive == true || _streamingDraft.value?.active == true) {
+                stopStreaming()
+            }
             aiEngine.releaseLoadedModelIfDifferent(model.absolutePath)
             settingsRepository.updateOnDeviceModelPath(model.absolutePath)
             settingsRepository.updateHasCompletedInitialModelPicker(true)
             _composerState.update { it.copy(errorMessage = null, missingModelRequired = false) }
-            _snackbarEvents.tryEmit("Swapped smoothly to ${model.fileName} offline")
+            _snackbarEvents.tryEmit("Switched offline model to ${model.fileName}")
+            val cfg = settings.value
+            taskScope.launch {
+                aiEngine.warmUpModel(model.absolutePath, cfg.contextLength, cfg.turboSpeedMode)
+            }
         }
     }
 
     fun deleteInstalledModel(model: InstalledLocalModel) {
         val manager = localModelManager ?: return
         viewModelScope.launch {
+            if (settings.value.onDeviceModelPath == model.absolutePath) {
+                aiEngine.releaseLoadedModelIfDifferent("")
+            }
             manager.deleteModel(model.fileName)
             if (settings.value.onDeviceModelPath == model.absolutePath) {
                 val remaining = manager.installedModels.value.firstOrNull()?.absolutePath.orEmpty()
@@ -1891,6 +3155,7 @@ class OxyAgentViewModel(
 
     fun clearAllLocalModels() {
         viewModelScope.launch {
+            aiEngine.releaseLoadedModelIfDifferent("")
             val count = localModelManager?.clearAllModels() ?: 0
             settingsRepository.updateOnDeviceModelPath("")
             refreshStorageStats()
@@ -1920,6 +3185,304 @@ class OxyAgentViewModel(
                 .onFailure { err ->
                     _snackbarEvents.tryEmit(err.localizedMessage ?: "Invalid backup JSON file")
                 }
+        }
+    }
+
+    // --- OXY API SERVER & REMOTE DEVICE SYNC ---
+
+    fun refreshApiServerNetworkInfo() {
+        val cfg = settings.value
+        OxyApiServerRuntime.syncConfig(
+            apiKey = cfg.apiServerKey,
+            port = cfg.apiServerPort,
+            requireApproval = cfg.apiRequireApproval
+        )
+    }
+
+    fun startApiServer() {
+        val ctx = appContext ?: return
+        val cfg = settings.value
+        val hasLocalModel = cfg.onDeviceModelPath.isNotBlank() &&
+            installedLocalModels.value.any { it.absolutePath == cfg.onDeviceModelPath }
+        if (!hasLocalModel) {
+            _snackbarEvents.tryEmit("Download or select an offline model on this device first to host OXY API.")
+            return
+        }
+        viewModelScope.launch {
+            val activeKey = cfg.apiServerKey.ifBlank {
+                OxyApiServerRuntime.generateSecureApiKey().also {
+                    settingsRepository.updateApiServerKey(it)
+                }
+            }
+            val result = OxyApiServerRuntime.startServer(
+                context = ctx,
+                apiKey = activeKey,
+                port = cfg.apiServerPort,
+                requireApproval = cfg.apiRequireApproval,
+                getSettings = { settings.value },
+                getInstalledModels = {
+                    localModelManager?.refreshInstalledModels()
+                    installedLocalModels.value
+                },
+                onSwitchModel = { targetModel ->
+                    aiEngine.releaseLoadedModelIfDifferent(targetModel.absolutePath)
+                    settingsRepository.updateOnDeviceModelPath(targetModel.absolutePath)
+                    val updatedCfg = settings.value
+                    aiEngine.warmUpModel(
+                        targetModel.absolutePath,
+                        updatedCfg.contextLength,
+                        updatedCfg.turboSpeedMode
+                    )
+                    true
+                },
+                onPairedChanged = { updatedList ->
+                    taskScope.launch {
+                        settingsRepository.updatePairedDevicesJson(
+                            OxyApiServerRuntime.serializePairedDevices(updatedList)
+                        )
+                    }
+                }
+            )
+            result.onSuccess { endpoint ->
+                _snackbarEvents.tryEmit("OXY API Server live at $endpoint")
+            }.onFailure { err ->
+                _snackbarEvents.tryEmit(err.localizedMessage ?: "Failed to start OXY API Server")
+            }
+        }
+    }
+
+    fun stopApiServer() {
+        OxyApiServerRuntime.stopServer(appContext)
+        _snackbarEvents.tryEmit("OXY API Server stopped")
+    }
+
+    fun toggleApiServer() {
+        if (OxyApiServerRuntime.state.value.isRunning) {
+            stopApiServer()
+        } else {
+            startApiServer()
+        }
+    }
+
+    fun clearApiServerLogs() {
+        OxyApiServerRuntime.clearActivityLogs()
+        _snackbarEvents.tryEmit("Cleared API activity logs")
+    }
+
+    fun regenerateApiServerKey() {
+        viewModelScope.launch {
+            val newKey = OxyApiServerRuntime.generateSecureApiKey()
+            settingsRepository.updateApiServerKey(newKey)
+            val cfg = settings.value
+            val wasRunning = OxyApiServerRuntime.state.value.isRunning
+            OxyApiServerRuntime.clearAllPairedDevices()
+            if (wasRunning && appContext != null) {
+                startApiServer()
+            } else {
+                OxyApiServerRuntime.syncConfig(newKey, cfg.apiServerPort, cfg.apiRequireApproval)
+            }
+            _snackbarEvents.tryEmit("Generated new OXY API key — existing devices must re-pair")
+        }
+    }
+
+    fun updateApiServerPort(port: Int) {
+        val safePort = port.coerceIn(1024, 65535)
+        viewModelScope.launch {
+            settingsRepository.updateApiServerPort(safePort)
+            val cfg = settings.value
+            if (OxyApiServerRuntime.state.value.isRunning && appContext != null) {
+                startApiServer()
+            } else {
+                OxyApiServerRuntime.syncConfig(cfg.apiServerKey, safePort, cfg.apiRequireApproval)
+                _snackbarEvents.tryEmit("API Server port set to $safePort")
+            }
+        }
+    }
+
+    fun updateApiRequireApproval(require: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.updateApiRequireApproval(require)
+            val cfg = settings.value
+            OxyApiServerRuntime.syncConfig(cfg.apiServerKey, cfg.apiServerPort, require)
+            _snackbarEvents.tryEmit(
+                if (require) "Approval popup enabled for new devices"
+                else "Auto-approve enabled for valid API key holders"
+            )
+        }
+    }
+
+    fun approvePendingDevice(requestId: String) {
+        OxyApiServerRuntime.resolvePendingApproval(requestId, allow = true)
+        _snackbarEvents.tryEmit("Device approved for OXY API sync")
+    }
+
+    fun denyPendingDevice(requestId: String) {
+        OxyApiServerRuntime.resolvePendingApproval(requestId, allow = false)
+        _snackbarEvents.tryEmit("Device sync request denied")
+    }
+
+    fun revokePairedDevice(deviceId: String) {
+        OxyApiServerRuntime.revokePairedDevice(deviceId)
+        _snackbarEvents.tryEmit("Revoked device access")
+    }
+
+    fun pairWithRemoteServer(urlOrSyncCode: String, apiKeyInput: String) {
+        if (_remotePairState.value.isPairing) return
+        val parsedBundle = OxyApiServerRuntime.parseSyncBundle(urlOrSyncCode)
+        val targetUrl = parsedBundle?.first ?: OxyApiServerRuntime.normalizeBaseUrl(urlOrSyncCode)
+        val targetKey = parsedBundle?.second ?: apiKeyInput.trim()
+
+        if (!OxyApiServerRuntime.isValidServerUrl(targetUrl)) {
+            _remotePairState.value = RemotePairUiState(
+                isPairing = false,
+                statusMessage = "Enter a valid host URL (e.g. http://192.168.1.42:8787) or paste a Sync Code.",
+                isError = true
+            )
+            return
+        }
+        if (targetKey.isBlank()) {
+            _remotePairState.value = RemotePairUiState(
+                isPairing = false,
+                statusMessage = "Enter the OXY API key from your host device.",
+                isError = true
+            )
+            return
+        }
+
+        viewModelScope.launch {
+            _remotePairState.value = RemotePairUiState(
+                isPairing = true,
+                statusMessage = "Waiting for Allow confirmation popup on host device…",
+                isError = false
+            )
+            val deviceId = settings.value.localDeviceId.ifBlank {
+                OxyApiServerRuntime.generateDeviceId().also {
+                    settingsRepository.updateLocalDeviceId(it)
+                }
+            }
+            val result = OxyRemoteApiClient.requestPairing(
+                baseUrl = targetUrl,
+                apiKey = targetKey,
+                localDeviceId = deviceId,
+                localDeviceName = OxyApiServerRuntime.currentDeviceDisplayName()
+            )
+            if (result.approved) {
+                settingsRepository.updateRemoteApiConfig(
+                    enabled = true,
+                    baseUrl = targetUrl,
+                    apiKey = targetKey,
+                    serverName = result.serverName,
+                    modelName = result.modelName
+                )
+                settingsRepository.updateHasCompletedInitialModelPicker(true)
+                _composerState.update { it.copy(errorMessage = null, missingModelRequired = false) }
+                _remotePairState.value = RemotePairUiState(
+                    isPairing = false,
+                    statusMessage = "Synced with ${result.serverName} (${result.modelName})",
+                    isError = false
+                )
+                _snackbarEvents.tryEmit("Connected to ${result.serverName} — chats now run on your host device!")
+                pingRemoteServer()
+                refreshRemoteModels()
+            } else {
+                _remotePairState.value = RemotePairUiState(
+                    isPairing = false,
+                    statusMessage = result.message,
+                    isError = true
+                )
+            }
+        }
+    }
+
+    fun pingRemoteServer() {
+        val cfg = settings.value
+        if (cfg.remoteApiBaseUrl.isBlank() || _isPingingRemote.value) return
+        viewModelScope.launch {
+            _isPingingRemote.value = true
+            val ping = OxyRemoteApiClient.pingServer(cfg.remoteApiBaseUrl)
+            _remotePingResult.value = ping
+            _isPingingRemote.value = false
+            if (ping.online && ping.modelName.isNotBlank() && ping.modelName != cfg.remoteModelName) {
+                settingsRepository.updateRemoteModelName(ping.modelName)
+            }
+        }
+    }
+
+    fun refreshRemoteModels() {
+        val cfg = settings.value
+        if (cfg.remoteApiBaseUrl.isBlank() || cfg.remoteApiKey.isBlank()) return
+        viewModelScope.launch {
+            val deviceId = cfg.localDeviceId.ifBlank { "oxy_client" }
+            OxyRemoteApiClient.fetchRemoteModels(
+                baseUrl = cfg.remoteApiBaseUrl,
+                apiKey = cfg.remoteApiKey,
+                localDeviceId = deviceId,
+                localDeviceName = OxyApiServerRuntime.currentDeviceDisplayName()
+            ).onSuccess { list ->
+                _remoteHostModels.value = list
+                list.firstOrNull { it.isActive }?.let { active ->
+                    if (active.id != cfg.remoteModelName) {
+                        settingsRepository.updateRemoteModelName(active.id)
+                    }
+                }
+            }
+        }
+    }
+
+    fun selectRemoteHostModel(model: OxyRemoteModelInfo) {
+        val cfg = settings.value
+        if (cfg.remoteApiBaseUrl.isBlank() || cfg.remoteApiKey.isBlank() || _isSwitchingRemoteModel.value) return
+        viewModelScope.launch {
+            _isSwitchingRemoteModel.value = true
+            val deviceId = cfg.localDeviceId.ifBlank { "oxy_client" }
+            val res = OxyRemoteApiClient.selectRemoteModel(
+                baseUrl = cfg.remoteApiBaseUrl,
+                apiKey = cfg.remoteApiKey,
+                localDeviceId = deviceId,
+                localDeviceName = OxyApiServerRuntime.currentDeviceDisplayName(),
+                fileName = model.fileName
+            )
+            _isSwitchingRemoteModel.value = false
+            res.onSuccess { switchedName ->
+                settingsRepository.updateRemoteModelName(switchedName)
+                _remoteHostModels.update { list ->
+                    list.map { it.copy(isActive = it.fileName == model.fileName) }
+                }
+                _snackbarEvents.tryEmit("Host device switched to $switchedName")
+            }.onFailure { err ->
+                _snackbarEvents.tryEmit(err.localizedMessage ?: "Failed to switch host model")
+            }
+        }
+    }
+
+    fun setRemoteApiEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.updateRemoteApiEnabled(enabled)
+            _snackbarEvents.tryEmit(
+                if (enabled) "Routing chats to remote OXY API Server"
+                else "Switched back to this device's local model"
+            )
+        }
+    }
+
+    fun disconnectRemoteServer() {
+        viewModelScope.launch {
+            settingsRepository.clearRemoteApiConfig()
+            _remotePairState.value = RemotePairUiState()
+            _remotePingResult.value = null
+            _remoteHostModels.value = emptyList()
+            _snackbarEvents.tryEmit("Disconnected from remote OXY Server")
+        }
+    }
+
+    companion object {
+        internal fun shouldWarnActiveBackgroundTask(
+            isTaskActive: Boolean,
+            runningConversationId: String?,
+            targetConversationId: String?
+        ): Boolean {
+            if (!isTaskActive || runningConversationId.isNullOrBlank()) return false
+            return targetConversationId == null || runningConversationId != targetConversationId
         }
     }
 }

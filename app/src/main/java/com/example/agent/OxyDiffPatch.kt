@@ -59,8 +59,16 @@ object OxyDiffPatchEngine {
 
     private val SIMPLE_GREETINGS = setOf(
         "hi", "hii", "hiii", "hello", "hey", "heyy", "namaste", "yo",
-        "sup", "good morning", "good evening", "good afternoon", "good night",
-        "ok", "okay", "thanks", "thank you", "bye", "hola", "haan", "thik hai"
+        "sup", "wassup", "good morning", "good evening", "good afternoon", "good night",
+        "ok", "okay", "thanks", "thank you", "bye", "hola", "haan", "thik hai",
+        "nice", "cool", "awesome", "great", "fine", "all good"
+    )
+
+    private val CASUAL_SMALL_TALK_PHRASES = listOf(
+        "how s going", "hows going", "how is it going", "how s it going", "hows it going",
+        "how are you", "how r u", "how are u", "how u doing", "how you doing",
+        "what s up", "whats up", "what up", "wassup",
+        "kaise ho", "kya haal", "kya hal", "kya chal raha", "sab badhiya", "aur batao"
     )
 
     fun isSimpleGreetingOrAck(prompt: String): Boolean {
@@ -71,16 +79,20 @@ object OxyDiffPatchEngine {
         if (cleaned.isEmpty()) return false
         if (cleaned in SIMPLE_GREETINGS) return true
         val words = cleaned.split(" ")
-        return words.size <= 3 && words.firstOrNull() in SIMPLE_GREETINGS
+        if (words.size <= 3 && words.firstOrNull() in SIMPLE_GREETINGS) return true
+        if (words.size <= 7 && CASUAL_SMALL_TALK_PHRASES.any { cleaned.contains(it) }) return true
+        return false
     }
 
+    private val FLEXIBLE_FENCE_REGEX = Regex("```[ \\t]*([A-Za-z0-9_+\\-#.]*)[ \\t]*\\r?\\n([\\s\\S]*?)```")
+
     fun findLatestCodeArtifact(history: List<ChatMessage>): ExtractedCodeArtifact? {
-        val fenceRegex = Regex("```([A-Za-z0-9_+\\-#.]*)\\n([\\s\\S]*?)```")
         // Only look at the most recent 2 assistant messages so stale code from much earlier
         // in the conversation doesn't hijack unrelated new tasks.
         val recentAssistantMessages = history.asReversed().filter { it.role == "assistant" }.take(2)
         for (msg in recentAssistantMessages) {
-            val matches = fenceRegex.findAll(msg.content).toList()
+            val activeContent = msg.activeBranch()?.content ?: msg.content
+            val matches = FLEXIBLE_FENCE_REGEX.findAll(activeContent).toList()
             for (match in matches.asReversed()) {
                 val lang = match.groupValues[1].trim().ifBlank { "text" }.lowercase(Locale.US)
                 val code = match.groupValues[2].trimEnd()
@@ -116,6 +128,14 @@ object OxyDiffPatchEngine {
         if (OxyPromptUnderstanding.tryEvaluateOfflineCalculation(userPrompt) != null) {
             return false
         }
+        // Do not hijack a fresh request targeting a different programming language than the last code artifact
+        val artLang = latestArtifact.language.lowercase(Locale.US)
+        val explicitNewLangs = listOf("python", "kotlin", "java", "c++", "rust", "golang", "swift", "sql", "bash")
+        val asksDifferentLanguage = explicitNewLangs.any { lang ->
+            OxyPromptUnderstanding.containsWord(lower, lang) && !artLang.contains(lang) &&
+                OxyPromptUnderstanding.containsAnyWordOrPhrase(lower, listOf("write", "create", "build", "make", "give me", "code"))
+        }
+        if (asksDifferentLanguage) return false
         return OxyPromptUnderstanding.containsAnyWordOrPhrase(lower, PATCH_INTENT_KEYWORDS)
     }
 
@@ -149,7 +169,7 @@ object OxyDiffPatchEngine {
             "(?:LANGUAGE:\\s*([A-Za-z0-9_+\\-#.]*)\\s*\\n)?<{5,7}\\s*SEARCH\\s*\\n([\\s\\S]*?)\\n={5,7}\\s*\\n([\\s\\S]*?)\\n>{5,7}\\s*REPLACE",
             RegexOption.IGNORE_CASE
         )
-        val fencedRegex = Regex("```([A-Za-z0-9_+\\-#.]*)\\n([\\s\\S]*?)(?:```|$)")
+        val fencedRegex = Regex("```[ \\t]*([A-Za-z0-9_+\\-#.]*)[ \\t]*\\r?\\n([\\s\\S]*?)(?:```|$)")
         var blockIndex = 0
         for (fence in fencedRegex.findAll(markdown)) {
             val lang = fence.groupValues[1].trim().lowercase(Locale.US)
@@ -299,9 +319,23 @@ object OxyDiffPatchEngine {
     }
 
     fun applyPatchToCode(originalCode: String, patch: CodePatchBlock): String? {
-        val search = patch.searchSnippet
-        val replace = patch.replaceSnippet
-        if (search.isEmpty()) return null
+        val rawSearch = patch.searchSnippet
+        val rawReplace = patch.replaceSnippet
+        if (rawSearch.isEmpty()) return null
+
+        // Small models occasionally copy the "12: " line numbers from buildPatchPromptContext into SEARCH/REPLACE.
+        val lineNumPrefixRegex = Regex("""^\s*\d{1,4}:\s?""")
+        val origHasLineNums = originalCode.lines().take(5).all { it.isBlank() || lineNumPrefixRegex.containsMatchIn(it) }
+        val search = if (!origHasLineNums && rawSearch.lines().filter { it.isNotBlank() }.all { lineNumPrefixRegex.containsMatchIn(it) }) {
+            rawSearch.lines().joinToString("\n") { it.replaceFirst(lineNumPrefixRegex, "") }
+        } else {
+            rawSearch
+        }
+        val replace = if (!origHasLineNums && rawReplace.lines().filter { it.isNotBlank() }.let { it.isNotEmpty() && it.all { l -> lineNumPrefixRegex.containsMatchIn(l) } }) {
+            rawReplace.lines().joinToString("\n") { it.replaceFirst(lineNumPrefixRegex, "") }
+        } else {
+            rawReplace
+        }
 
         // 1. Exact substring match
         if (originalCode.contains(search)) {
@@ -315,7 +349,7 @@ object OxyDiffPatchEngine {
             return normCode.replaceFirst(normSearch, replace.replace("\r\n", "\n"))
         }
 
-        // 3. Whitespace-trimmed line-sequence match (handles slight indentation differences from small LLMs)
+        // 3. Whitespace-trimmed & collapsed-spacing line-sequence match (handles minor indentation/spacing drift)
         val codeLines = normCode.lines()
         val searchLines = normSearch.lines().map { it.trim() }.filterNot { it.isEmpty() }
         if (searchLines.isEmpty()) return null
@@ -324,34 +358,43 @@ object OxyDiffPatchEngine {
             if (line.trim().isNotEmpty()) idx else null
         }
 
-        for (pos in 0..(nonBlankIndices.size - searchLines.size)) {
-            var allMatch = true
-            for (k in searchLines.indices) {
-                val lineIdx = nonBlankIndices[pos + k]
-                if (codeLines[lineIdx].trim() != searchLines[k]) {
-                    allMatch = false
-                    break
-                }
-            }
-            if (allMatch) {
-                val startLineIdx = nonBlankIndices[pos]
-                val endLineIdx = nonBlankIndices[pos + searchLines.size - 1]
-                val leadingIndent = codeLines[startLineIdx].takeWhile { it == ' ' || it == '\t' }
-                val replacementLines = replace.replace("\r\n", "\n").lines().mapIndexed { rIdx, line ->
-                    if (rIdx == 0 && leadingIndent.isNotEmpty() && !line.startsWith(leadingIndent) && line.isNotBlank()) {
-                        leadingIndent + line.trimStart()
+        fun normalizeForFuzzy(line: String): String = line.trim().replace(Regex("""\s+"""), " ")
+
+        for (fuzzyPass in 0..1) {
+            for (pos in 0..(nonBlankIndices.size - searchLines.size)) {
+                var allMatch = true
+                for (k in searchLines.indices) {
+                    val lineIdx = nonBlankIndices[pos + k]
+                    val matchesLine = if (fuzzyPass == 0) {
+                        codeLines[lineIdx].trim() == searchLines[k]
                     } else {
-                        line
+                        normalizeForFuzzy(codeLines[lineIdx]) == normalizeForFuzzy(searchLines[k])
+                    }
+                    if (!matchesLine) {
+                        allMatch = false
+                        break
                     }
                 }
-                val resultLines = buildList {
-                    addAll(codeLines.subList(0, startLineIdx))
-                    addAll(replacementLines)
-                    if (endLineIdx + 1 < codeLines.size) {
-                        addAll(codeLines.subList(endLineIdx + 1, codeLines.size))
+                if (allMatch) {
+                    val startLineIdx = nonBlankIndices[pos]
+                    val endLineIdx = nonBlankIndices[pos + searchLines.size - 1]
+                    val leadingIndent = codeLines[startLineIdx].takeWhile { it == ' ' || it == '\t' }
+                    val replacementLines = replace.replace("\r\n", "\n").lines().mapIndexed { rIdx, line ->
+                        if (rIdx == 0 && leadingIndent.isNotEmpty() && !line.startsWith(leadingIndent) && line.isNotBlank()) {
+                            leadingIndent + line.trimStart()
+                        } else {
+                            line
+                        }
                     }
+                    val resultLines = buildList {
+                        addAll(codeLines.subList(0, startLineIdx))
+                        addAll(replacementLines)
+                        if (endLineIdx + 1 < codeLines.size) {
+                            addAll(codeLines.subList(endLineIdx + 1, codeLines.size))
+                        }
+                    }
+                    return resultLines.joinToString("\n")
                 }
-                return resultLines.joinToString("\n")
             }
         }
         return null
@@ -361,8 +404,7 @@ object OxyDiffPatchEngine {
         targetMessageContent: String,
         patch: CodePatchBlock
     ): PatchApplyResult {
-        val fenceRegex = Regex("```([A-Za-z0-9_+\\-#.]*)\\n([\\s\\S]*?)```")
-        val matches = fenceRegex.findAll(targetMessageContent).toList()
+        val matches = FLEXIBLE_FENCE_REGEX.findAll(targetMessageContent).toList()
 
         // Prefer matching code fences whose language matches or last code fence in message
         val orderedMatches = matches.sortedByDescending { match ->
@@ -406,12 +448,11 @@ object OxyDiffPatchEngine {
         oldCode: String,
         newCode: String
     ): String {
-        val cleanOld = oldCode.trimEnd()
-        val cleanNew = newCode.trimEnd()
-        val fenceRegex = Regex("```([A-Za-z0-9_+\\-#.]*)\\n([\\s\\S]*?)```")
-        for (match in fenceRegex.findAll(messageContent)) {
+        val cleanOld = oldCode.replace("\r\n", "\n").trimEnd()
+        val cleanNew = newCode.replace("\r\n", "\n").trimEnd()
+        for (match in FLEXIBLE_FENCE_REGEX.findAll(messageContent)) {
             val lang = match.groupValues[1].trim()
-            val body = match.groupValues[2].trimEnd()
+            val body = match.groupValues[2].replace("\r\n", "\n").trimEnd()
             if (body == cleanOld) {
                 return messageContent.replaceRange(match.range, "```$lang\n$cleanNew\n```")
             }

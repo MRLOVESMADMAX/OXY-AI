@@ -1,5 +1,6 @@
 package com.example.agent
 
+import android.graphics.Bitmap
 import com.example.core.UserLocationFix
 import com.example.data.model.AgentTraceStep
 import com.example.data.model.AttachedDocument
@@ -31,7 +32,8 @@ data class ToolExecutionResult(
     val toolContext: String,
     val sources: List<CitedSource>,
     val effectiveMode: OxyToolMode,
-    val directVerifiedReply: String? = null
+    val directVerifiedReply: String? = null,
+    val directVerifiedLabel: String? = null
 )
 
 class OxyAgentTools(
@@ -67,16 +69,20 @@ class OxyAgentTools(
         attachedDocument: AttachedDocument?,
         recentHistory: List<ChatMessage> = emptyList()
     ): OxyToolMode {
+        val isBrowserAction = OxyPromptUnderstanding.isBrowserActionPrompt(prompt)
         val effectivePrompt = OxyPromptUnderstanding.resolveEffectiveSearchQuery(prompt, recentHistory)
         val detectedUrl = urlRegex.find(prompt)?.value?.trimEnd('.', ',', ')', ';')
         val isGitHubUrl = detectedUrl != null && githubRegex.containsMatchIn(detectedUrl)
         val lower = effectivePrompt.lowercase(Locale.ROOT)
         val wantsDeepResearch = requestedMode == OxyToolMode.DEEP_RESEARCH ||
             (requestedMode == OxyToolMode.AUTO && detectedUrl == null && !hasImage && attachedDocument == null &&
-                OxyPromptUnderstanding.containsAnyWordOrPhrase(lower, deepResearchPhrases) &&
-                !isLocalPoiQuery(effectivePrompt))
+                (isBrowserAction ||
+                    (OxyPromptUnderstanding.containsAnyWordOrPhrase(lower, deepResearchPhrases) &&
+                        !isLocalPoiQuery(effectivePrompt))))
         val hasLiveSearchIntent = OxyPromptUnderstanding.containsAnyWordOrPhrase(lower, liveWebSearchPhrases) ||
             (OxyPromptUnderstanding.containsWord(lower, "latest") && OxyPromptUnderstanding.containsWord(lower, "news")) ||
+            OxyPromptUnderstanding.isWeatherQuery(effectivePrompt) ||
+            OxyPromptUnderstanding.extractCurrencyConversion(effectivePrompt) != null ||
             isLocalPoiQuery(effectivePrompt)
         val wantsSearch = requestedMode == OxyToolMode.SEARCH ||
             (requestedMode == OxyToolMode.AUTO && detectedUrl == null && !hasImage && attachedDocument == null &&
@@ -108,15 +114,92 @@ class OxyAgentTools(
         prompt: String,
         recentHistory: List<ChatMessage> = emptyList()
     ): Boolean {
+        if (OxyPromptUnderstanding.isDirectCurrentLocationQuestion(prompt)) return true
+        if (OxyPromptUnderstanding.isLocationCorrectionFollowUp(prompt)) return true
         val effectivePrompt = OxyPromptUnderstanding.resolveEffectiveSearchQuery(prompt, recentHistory)
+        if (OxyPromptUnderstanding.isWeatherQuery(effectivePrompt)) {
+            return OxyPromptUnderstanding.extractWeatherLocation(effectivePrompt).isBlank()
+        }
         if (!isLocalPoiQuery(effectivePrompt)) return false
         val lower = effectivePrompt.lowercase(Locale.ROOT)
         val explicitSelfLocation = Regex(
-            """\b(near\s+me|around\s+me|to\s+me|by\s+me|near\s+here|around\s+here|from\s+here|my\s+location|current\s+location)\b"""
+            """\b(near\s+me|around\s+me|close\s+to\s+me|closest\s+to\s+me|nearest\s+to\s+me|to\s+me|by\s+me|from\s+me|near\s+here|around\s+here|from\s+here|right\s+here|my\s+location|my\s+current\s+location|current\s+location|in\s+my\s+area|my\s+area|this\s+area|my\s+city)\b"""
         ).containsMatchIn(lower)
         if (explicitSelfLocation) return true
         val targets = extractNearTargets(effectivePrompt)
         return targets.any { it.locality.isBlank() }
+    }
+
+    /**
+     * Fast zero-key HTTPS approximate IP geolocation fallback used ONLY when live device GPS
+     * is unavailable or permission hasn't been granted yet, so OXY always knows the user's real city/region.
+     */
+    suspend fun lookupApproxLocationByIp(): UserLocationFix? = withContext(Dispatchers.IO) {
+        lookupApproxLocationByIpBlocking()
+    }
+
+    private fun lookupApproxLocationByIpBlocking(): UserLocationFix? {
+        // Primary: geojs.io (fast, no API key, HTTPS)
+        runCatching {
+            val req = Request.Builder()
+                .url("https://get.geojs.io/v1/ip/geo.json")
+                .header("User-Agent", "OXY-4.1-Android-Agent")
+                .build()
+            val body = httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+            }
+            if (body.isNotBlank()) {
+                val root = JSONObject(body)
+                val lat = root.optString("latitude", "").toDoubleOrNull()
+                val lon = root.optString("longitude", "").toDoubleOrNull()
+                if (lat != null && lon != null && lat.isFinite() && lon.isFinite() && !(lat == 0.0 && lon == 0.0)) {
+                    val city = root.optString("city", "").trim()
+                    val region = root.optString("region", "").trim()
+                    val country = root.optString("country", "").trim()
+                    val label = listOf(city, region, country)
+                        .filter { it.isNotBlank() }
+                        .distinct()
+                        .take(2)
+                        .joinToString(", ")
+                    return UserLocationFix(
+                        latitude = lat,
+                        longitude = lon,
+                        label = label,
+                        isApproximate = true
+                    )
+                }
+            }
+        }
+        // Fallback: ipwho.is (HTTPS, no API key)
+        return runCatching {
+            val req = Request.Builder()
+                .url("https://ipwho.is/")
+                .header("User-Agent", "OXY-4.1-Android-Agent")
+                .build()
+            val body = httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+            }
+            if (body.isBlank()) return@runCatching null
+            val root = JSONObject(body)
+            if (!root.optBoolean("success", true)) return@runCatching null
+            val lat = root.optDouble("latitude", Double.NaN)
+            val lon = root.optDouble("longitude", Double.NaN)
+            if (!lat.isFinite() || !lon.isFinite() || (lat == 0.0 && lon == 0.0)) return@runCatching null
+            val city = root.optString("city", "").trim()
+            val region = root.optString("region", "").trim()
+            val country = root.optString("country", "").trim()
+            val label = listOf(city, region, country)
+                .filter { it.isNotBlank() }
+                .distinct()
+                .take(2)
+                .joinToString(", ")
+            UserLocationFix(
+                latitude = lat,
+                longitude = lon,
+                label = label,
+                isApproximate = true
+            )
+        }.getOrNull()
     }
 
     suspend fun reverseGeocodeArea(lat: Double, lon: Double): String = withContext(Dispatchers.IO) {
@@ -158,6 +241,7 @@ class OxyAgentTools(
         isOnline: Boolean = true,
         recentHistory: List<ChatMessage> = emptyList(),
         userLocation: UserLocationFix? = null,
+        attachedImage: Bitmap? = null,
         onBrowserEvent: suspend (BrowserResearchEvent) -> Unit = {},
         onTraceUpdate: suspend (AgentTraceStep) -> Unit
     ): ToolExecutionResult = withContext(Dispatchers.IO) {
@@ -168,6 +252,7 @@ class OxyAgentTools(
         val contextBuilder = StringBuilder()
         val sources = mutableListOf<CitedSource>()
         var directVerifiedReply: String? = null
+        var directVerifiedLabel: String? = null
 
         if (attachedDocument != null) {
             val start = System.currentTimeMillis()
@@ -227,7 +312,7 @@ class OxyAgentTools(
                         status = TraceStepStatus.RUNNING
                     )
                 )
-                val searchResult = performWebSearch(effectivePrompt)
+                val searchResult = performWebSearch(effectivePrompt, userLocation)
                 val searchElapsed = System.currentTimeMillis() - searchStart
                 if (searchResult.error == null && searchResult.sources.isNotEmpty()) {
                     contextBuilder.appendLine("DEEP RESEARCH SEARCH SNIPPETS:")
@@ -452,6 +537,7 @@ class OxyAgentTools(
                     sources.addAll(searchResult.sources)
                     if (attachedDocument == null && !hasImage && !searchResult.directVerifiedReply.isNullOrBlank()) {
                         directVerifiedReply = searchResult.directVerifiedReply
+                        directVerifiedLabel = searchResult.directVerifiedLabel
                     }
                     val discovered = searchResult.sources.map { src ->
                         ResearchPageEntry(
@@ -487,14 +573,41 @@ class OxyAgentTools(
             }
 
             OxyToolMode.IMAGE -> {
-                onTraceUpdate(
-                    AgentTraceStep(
-                        title = "Vision Encoder",
-                        detail = if (hasImage) "Prepared multimodal image frame for visual reasoning" else "Vision mode active (no image attached)",
-                        status = TraceStepStatus.DONE,
-                        durationMs = 12L
+                val start = System.currentTimeMillis()
+                if (attachedImage != null) {
+                    val analysis = runCatching { OxyVisualAnalyzer.analyzeBitmap(attachedImage) }.getOrNull()
+                    val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(2L)
+                    if (analysis != null) {
+                        contextBuilder.appendLine(analysis.promptContextBlock)
+                        contextBuilder.appendLine()
+                        onTraceUpdate(
+                            AgentTraceStep(
+                                title = "Vision Inspector",
+                                detail = analysis.shortTraceDetail,
+                                status = TraceStepStatus.DONE,
+                                durationMs = elapsed
+                            )
+                        )
+                    } else {
+                        onTraceUpdate(
+                            AgentTraceStep(
+                                title = "Vision Inspector",
+                                detail = "Image attached (${attachedImage.width}x${attachedImage.height} px)",
+                                status = TraceStepStatus.DONE,
+                                durationMs = elapsed
+                            )
+                        )
+                    }
+                } else {
+                    onTraceUpdate(
+                        AgentTraceStep(
+                            title = "Vision Inspector",
+                            detail = if (hasImage) "Image frame attached for visual reasoning" else "Vision mode active (no image attached)",
+                            status = TraceStepStatus.DONE,
+                            durationMs = 4L
+                        )
                     )
-                )
+                }
             }
 
             OxyToolMode.AUTO -> {
@@ -552,7 +665,8 @@ class OxyAgentTools(
             toolContext = contextBuilder.toString().trim(),
             sources = sources.distinctBy { it.url }.take(10),
             effectiveMode = effectiveMode,
-            directVerifiedReply = directVerifiedReply
+            directVerifiedReply = directVerifiedReply,
+            directVerifiedLabel = directVerifiedLabel
         )
     }
 
@@ -561,7 +675,8 @@ class OxyAgentTools(
         val shortStatus: String = "",
         val sources: List<CitedSource> = emptyList(),
         val error: String? = null,
-        val directVerifiedReply: String? = null
+        val directVerifiedReply: String? = null,
+        val directVerifiedLabel: String? = null
     )
 
     private fun fetchGitHubRepo(url: String): SingleToolOutput {
@@ -719,7 +834,27 @@ class OxyAgentTools(
             )
         }
 
-        // 2. High-precision Local POI / Place Search (with distance in km & addresses)
+        // 2a. Live Currency Exchange Lookup (zero-key open.er-api)
+        val currencyReq = OxyPromptUnderstanding.extractCurrencyConversion(rawTrimmed)
+            ?: OxyPromptUnderstanding.extractCurrencyConversion(cleanedQuery)
+        if (currencyReq != null) {
+            val fxOut = performCurrencyLookup(currencyReq.first, currencyReq.second, currencyReq.third)
+            if (fxOut.error == null && !fxOut.directVerifiedReply.isNullOrBlank()) {
+                return fxOut
+            }
+        }
+
+        // 2b. Live Weather Lookup (zero-key Open-Meteo + GPS / city geocoding)
+        if (OxyPromptUnderstanding.isWeatherQuery(rawTrimmed) || OxyPromptUnderstanding.isWeatherQuery(cleanedQuery)) {
+            val city = OxyPromptUnderstanding.extractWeatherLocation(rawTrimmed)
+                .ifBlank { OxyPromptUnderstanding.extractWeatherLocation(cleanedQuery) }
+            val weatherOut = performWeatherLookup(city, userLocation)
+            if (weatherOut.error == null && !weatherOut.directVerifiedReply.isNullOrBlank()) {
+                return weatherOut
+            }
+        }
+
+        // 2c. High-precision Local POI / Place Search (with distance in km & addresses)
         if (isLocalPoiQuery(rawTrimmed) || isLocalPoiQuery(cleanedQuery)) {
             val poiOutput = performLocalPoiSearch(
                 query = if (cleanedQuery.length >= 3) cleanedQuery else rawTrimmed,
@@ -730,9 +865,40 @@ class OxyAgentTools(
             }
         }
 
-        // 3. DuckDuckGo HTML / Lite web search for general queries
-        val effectiveQuery = if (cleanedQuery.count { it.isLetterOrDigit() } >= 2) cleanedQuery else rawTrimmed
-        val ddgResults = runCatching { queryDuckDuckGoHtml(effectiveQuery) }.getOrDefault(emptyList())
+        // 3. DuckDuckGo HTML -> Lite web search for general queries (anchor with userLocation area whenever relevant)
+        val baseEffectiveQuery = if (cleanedQuery.count { it.isLetterOrDigit() } >= 2) cleanedQuery else rawTrimmed
+        val locLabel = userLocation?.label.orEmpty().trim()
+        val lowerBase = baseEffectiveQuery.lowercase(Locale.ROOT)
+        val mentionsSelfLoc = Regex(
+            """\b(near\s+me|around\s+me|here|right\s+here|my\s+location|my\s+city|my\s+area|current\s+location|nearby|local)\b""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(lowerBase)
+        val isLocationSensitiveWebQuery = isLocalPoiQuery(rawTrimmed) || mentionsSelfLoc ||
+            OxyPromptUnderstanding.containsAnyWordOrPhrase(
+                lowerBase,
+                listOf(
+                    "petrol price", "diesel price", "fuel price", "cng price", "gold price", "gold rate",
+                    "silver price", "local news", "news today", "traffic", "aqi", "air quality",
+                    "sunrise", "sunset", "showtimes", "movies playing", "things to do",
+                    "best restaurants", "best cafes", "best places", "power cut", "emergency number"
+                )
+            )
+        val effectiveQuery = if (isLocationSensitiveWebQuery && locLabel.isNotBlank() &&
+            !baseEffectiveQuery.contains(locLabel, ignoreCase = true)
+        ) {
+            val cleanedOfSelfLoc = baseEffectiveQuery
+                .replace(
+                    Regex("""\b(near\s+me|around\s+me|right\s+here|at\s+my\s+location|in\s+my\s+location|my\s+location|in\s+my\s+area|my\s+area|my\s+city|here)\b""", RegexOption.IGNORE_CASE),
+                    " "
+                )
+                .replace(Regex("""\s{2,}"""), " ")
+                .trim()
+                .ifBlank { baseEffectiveQuery }
+            "$cleanedOfSelfLoc $locLabel".trim()
+        } else {
+            baseEffectiveQuery
+        }
+        val ddgResults = queryDuckDuckGoResilient(effectiveQuery)
         if (ddgResults.isNotEmpty()) {
             val formatted = ddgResults.mapIndexed { idx, item ->
                 "${idx + 1}. ${item.title}\n   URL: ${item.url}\n   Snippet: ${item.snippet}"
@@ -744,13 +910,25 @@ class OxyAgentTools(
             )
         }
 
-        // 4. Wikipedia search ONLY for general encyclopedic topics (never for POI/local/near queries)
+        // 4. Wikipedia search + REST Summary ONLY for general encyclopedic topics (never for POI/local/near queries)
         if (isEncyclopedicQuery(effectiveQuery)) {
-            val wikiResults = runCatching { queryWikipediaSearch(effectiveQuery) }.getOrDefault(emptyList())
+            val cleanWikiQuery = OxyPromptUnderstanding.stripHinglishQuestionBoilerplate(effectiveQuery)
+            val wikiResults = runCatching { queryWikipediaSearch(cleanWikiQuery) }.getOrDefault(emptyList())
             if (wikiResults.isNotEmpty()) {
-                val formatted = wikiResults.mapIndexed { idx, item ->
-                    "${idx + 1}. ${item.title}\n   URL: ${item.url}\n   Snippet: ${item.snippet}"
-                }.joinToString("\n\n")
+                val topSummary = runCatching { queryWikipediaRestSummary(wikiResults.first().title) }.getOrNull()
+                val formatted = buildString {
+                    if (topSummary != null && topSummary.snippet.isNotBlank()) {
+                        appendLine("SUMMARY (${topSummary.title}): ${topSummary.snippet}")
+                        appendLine("URL: ${topSummary.url}")
+                        appendLine()
+                    }
+                    wikiResults.forEachIndexed { idx, item ->
+                        appendLine("${idx + 1}. ${item.title}")
+                        appendLine("   URL: ${item.url}")
+                        appendLine("   Snippet: ${item.snippet}")
+                        appendLine()
+                    }
+                }.trim()
                 return SingleToolOutput(
                     summary = formatted,
                     shortStatus = "Retrieved ${wikiResults.size} reference sources",
@@ -791,7 +969,7 @@ class OxyAgentTools(
         return earthRadiusKm * c
     }
 
-    private data class ParsedLocalPoi(
+    internal data class ParsedLocalPoi(
         val name: String,
         val address: String,
         val lat: Double,
@@ -855,32 +1033,45 @@ class OxyAgentTools(
     internal fun extractNearTarget(query: String): ParsedNearTarget {
         val rawLower = normalizeLocalPlaceTypos(query).trim().lowercase(Locale.ROOT)
         val cleanLower = rawLower
-            .replace(Regex("""\b(to me|around me|near me|near here|closest to me|nearest to me|by me)\b""", RegexOption.IGNORE_CASE), "")
+            .replace(
+                Regex(
+                    """^(?:please\s+)?(?:can you\s+)?(?:i\s+want\s+to\s+go\s+to|take\s+me\s+to|navigate\s+to|directions\s+to|route\s+to|find\s+me|find|locate|search\s+for|search|lookup|show\s+me|show|give\s+me|list|tell\s+me|where\s+is|where\s+are)\s+""",
+                    RegexOption.IGNORE_CASE
+                ),
+                ""
+            )
+            .replace(
+                Regex(
+                    """\b(closest\s+to\s+me|nearest\s+to\s+me|close\s+to\s+me|near\s+to\s+me|near\s+my\s+current\s+location|around\s+my\s+current\s+location|at\s+my\s+current\s+location|near\s+my\s+location|around\s+my\s+location|at\s+my\s+location|to\s+my\s+location|near\s+current\s+location|my\s+current\s+location|current\s+location|my\s+location|in\s+my\s+area|near\s+my\s+area|my\s+area|this\s+area|near\s+me|around\s+me|to\s+me|by\s+me|from\s+me|near\s+here|around\s+here|from\s+here|right\s+here|within\s+\d+\s*(?:km|m|miles?)|in\s+\d+\s*(?:km|m|miles?))\b""",
+                    RegexOption.IGNORE_CASE
+                ),
+                ""
+            )
+            .replace(Regex("""\b(please|pls|right\s+now|now)\b""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\s{2,}"""), " ")
             .replace(Regex("""[?!.,]+$"""), "")
             .trim()
 
-        // Match natural location prepositions including "nearest hospital to isanpur chokdi",
-        // "nearest airport to isanpur", "hospital near isanpur", "bank in maninagar", "atm at narol".
+        // Match natural location prepositions ("nearest hospital to isanpur chokdi",
+        // "hospital near isanpur", "bank in maninagar", "atm at narol") while rejecting
+        // verb targets via isInvalidLocality.
         val nearPattern = Regex(
             """\b(?:closest\s+to|nearest\s+to|next\s+to|near\s+to|near|nearby|around|in|at|to)\s+([a-zA-Z0-9\s,\-]+)$""",
             RegexOption.IGNORE_CASE
         )
         val match = nearPattern.find(cleanLower)
-        val rawLocality = match?.groupValues?.getOrNull(1)?.trim().orEmpty()
-        val rawPoi = if (match != null) {
+        val candidateLocality = match?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val isInvalidLocality = candidateLocality.isBlank() ||
+            candidateLocality in setOf("me", "here", "there", "my", "home", "location", "area", "place") ||
+            Regex("""^(?:a|an|the|nearest|closest|nearby|any|some)\b""").containsMatchIn(candidateLocality)
+        val rawLocality = if (isInvalidLocality) "" else candidateLocality
+        val rawPoi = if (match != null && !isInvalidLocality) {
             cleanLower.substring(0, match.range.first).trim()
         } else {
             cleanLower
         }
 
         val cleanedPoi = rawPoi
-            .replace(
-                Regex(
-                    """^(?:please\s+)?(?:can you\s+)?(?:find me|find|locate|search|lookup|show me|show|give me|list|tell me|where is|where are)\s+""",
-                    RegexOption.IGNORE_CASE
-                ),
-                ""
-            )
             .replace(
                 Regex("""^(?:a|an|the|any|some|best|top|good|nearest|closest|nearby)\s+""", RegexOption.IGNORE_CASE),
                 ""
@@ -1044,14 +1235,25 @@ class OxyAgentTools(
         """.trimIndent()
 
         val encoded = URLEncoder.encode(overpassQl, "UTF-8")
-        val req = Request.Builder()
-            .url("https://overpass-api.de/api/interpreter?data=$encoded")
-            .header("User-Agent", "OXY-4.1-Android-Agent (OpenSource Android AI; mr_gaming1141@github.com)")
-            .build()
-
-        val body = httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return emptyList()
-            resp.body?.string().orEmpty()
+        val mirrors = listOf(
+            "https://overpass-api.de/api/interpreter?data=$encoded",
+            "https://overpass.kumi.systems/api/interpreter?data=$encoded"
+        )
+        var body = ""
+        for (mirrorUrl in mirrors) {
+            val fetched = runCatching {
+                val req = Request.Builder()
+                    .url(mirrorUrl)
+                    .header("User-Agent", "OXY-4.1-Android-Agent (OpenSource Android AI; mr_gaming1141@github.com)")
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+                }
+            }.getOrDefault("")
+            if (fetched.isNotBlank() && fetched.trimStart().startsWith("{")) {
+                body = fetched
+                break
+            }
         }
         if (body.isBlank()) return emptyList()
 
@@ -1117,6 +1319,98 @@ class OxyAgentTools(
         return results
     }
 
+    internal fun buildGoogleMapsDirectionsUrl(
+        destLat: Double,
+        destLon: Double,
+        userLocation: UserLocationFix? = null
+    ): String {
+        val dest = String.format(Locale.US, "%.6f,%.6f", destLat, destLon)
+        val originParam = if (userLocation != null &&
+            userLocation.latitude.isFinite() &&
+            userLocation.longitude.isFinite()
+        ) {
+            val orig = String.format(Locale.US, "%.6f,%.6f", userLocation.latitude, userLocation.longitude)
+            "&origin=$orig"
+        } else {
+            ""
+        }
+        return "https://www.google.com/maps/dir/?api=1$originParam&destination=$dest&travelmode=driving"
+    }
+
+    internal fun buildGoogleMapsDirectionsUrlForQuery(
+        placeQuery: String,
+        userLocation: UserLocationFix? = null
+    ): String {
+        val encodedDest = URLEncoder.encode(placeQuery.trim().ifBlank { "nearby" }, "UTF-8")
+        val originParam = if (userLocation != null &&
+            userLocation.latitude.isFinite() &&
+            userLocation.longitude.isFinite()
+        ) {
+            val orig = String.format(Locale.US, "%.6f,%.6f", userLocation.latitude, userLocation.longitude)
+            "&origin=$orig"
+        } else {
+            ""
+        }
+        return "https://www.google.com/maps/dir/?api=1$originParam&destination=$encodedDest&travelmode=driving"
+    }
+
+    internal fun rankAndPadLocalPois(
+        rawPois: List<ParsedLocalPoi>,
+        brandFilter: String?,
+        maxItems: Int
+    ): List<ParsedLocalPoi> {
+        val deduped = rawPois
+            .sortedBy { it.distanceKm ?: 999.0 }
+            .distinctBy { poi ->
+                val cleanName = poi.name.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]+"), "")
+                val latBucket = (poi.lat * 500.0).toInt()
+                val lonBucket = (poi.lon * 500.0).toInt()
+                "$cleanName@$latBucket,$lonBucket"
+            }
+
+        if (brandFilter.isNullOrBlank()) {
+            return deduped.take(maxItems)
+        }
+
+        val isBrandMatch: (ParsedLocalPoi) -> Boolean = when (brandFilter) {
+            "HP" -> { poi ->
+                poi.name.contains("hp", ignoreCase = true) ||
+                    poi.name.contains("hindustan", ignoreCase = true) ||
+                    poi.amenities.contains("hp", ignoreCase = true)
+            }
+            "Bharat Petroleum" -> { poi ->
+                poi.name.contains("bharat", ignoreCase = true) ||
+                    poi.name.contains("bpcl", ignoreCase = true) ||
+                    poi.amenities.contains("bharat", ignoreCase = true)
+            }
+            "IndianOil" -> { poi ->
+                poi.name.contains("indian", ignoreCase = true) ||
+                    poi.name.contains("iocl", ignoreCase = true) ||
+                    poi.amenities.contains("indian", ignoreCase = true)
+            }
+            "Jio-bp" -> { poi ->
+                poi.name.contains("jio", ignoreCase = true) ||
+                    poi.name.contains("reliance", ignoreCase = true) ||
+                    poi.amenities.contains("jio", ignoreCase = true)
+            }
+            else -> { poi ->
+                poi.name.contains(brandFilter, ignoreCase = true) ||
+                    poi.amenities.contains(brandFilter, ignoreCase = true)
+            }
+        }
+
+        val matched = deduped.filter(isBrandMatch)
+        val others = deduped.filterNot(isBrandMatch)
+        val minDesired = minOf(3, maxItems)
+        // Always put exact brand matches first, then pad up to 3 nearby alternatives so the user
+        // gets 2-3 real places instead of just 1 lonely result.
+        return if (matched.size >= minDesired) {
+            matched.take(maxItems)
+        } else {
+            (matched + others).take(maxItems)
+        }
+    }
+
     private fun lookupSingleTargetPois(
         target: ParsedNearTarget,
         maxItems: Int,
@@ -1132,137 +1426,120 @@ class OxyAgentTools(
                 ?: userLocation?.let { Pair(it.latitude, it.longitude) }
         }
         val poiList = mutableListOf<ParsedLocalPoi>()
+        val minDesiredResults = minOf(3, maxItems)
 
-        // 1. Live OpenStreetMap Overpass API search with adaptive radius (supports both categorized and custom POIs)
+        fun distinctCount(): Int = poiList.distinctBy { it.name.lowercase(Locale.ROOT) }.size
+
+        // 1. Live OpenStreetMap Overpass API search with progressive radius expansion until >= 3 places found
         val effectiveOverpassFilter = target.osmOverpassFilter ?: run {
             val safeTerm = poiTerm.replace(Regex("""[^a-zA-Z0-9\s\-]"""), "").trim()
             if (safeTerm.length >= 3) """["name"~"$safeTerm",i]""" else null
         }
         if (refCoords != null && effectiveOverpassFilter != null) {
-            runCatching {
-                poiList.addAll(
-                    queryOverpassNearbyPois(
-                        refCoords = refCoords,
-                        osmFilter = effectiveOverpassFilter,
-                        poiLabel = poiTerm,
-                        radiusMeters = target.searchRadiusMeters
-                    )
-                )
-            }
-            if (poiList.size < 2 && target.searchRadiusMeters < 20_000) {
+            val radii = listOf(
+                target.searchRadiusMeters,
+                maxOf(12_000, target.searchRadiusMeters * 2),
+                25_000
+            ).distinct().filter { it <= 35_000 }
+            for (radius in radii) {
+                if (distinctCount() >= minDesiredResults) break
                 runCatching {
                     poiList.addAll(
                         queryOverpassNearbyPois(
                             refCoords = refCoords,
                             osmFilter = effectiveOverpassFilter,
                             poiLabel = poiTerm,
-                            radiusMeters = target.searchRadiusMeters * 2
+                            radiusMeters = radius
                         )
                     )
                 }
             }
         }
 
-        // 2. Live OpenStreetMap Nominatim bounded search (companion/fallback for arbitrary POIs)
-        if (poiList.size < maxItems) {
-            val nominatimQuery = buildString {
+        // 2. Live OpenStreetMap Nominatim search (bounded + wider viewbox + unbounded fallback for >= 3 places)
+        if (distinctCount() < minDesiredResults) {
+            val brandedPoiQuery = buildString {
                 if (!target.brandFilter.isNullOrBlank()) {
                     append(target.brandFilter).append(" ")
                 }
                 append(poiTerm)
-                val targetLoc = cleanLocality.ifBlank { locality }.ifBlank { userLocation?.label.orEmpty() }
-                if (targetLoc.isNotBlank()) {
-                    append(" ").append(targetLoc)
+            }.trim()
+            val targetLoc = cleanLocality.ifBlank { locality }.ifBlank { userLocation?.label.orEmpty() }
+            val nominatimQueries = buildList {
+                if (refCoords != null) add(brandedPoiQuery)
+                if (targetLoc.isNotBlank()) add("$brandedPoiQuery $targetLoc".trim())
+                if (!target.brandFilter.isNullOrBlank()) {
+                    if (refCoords != null) add(poiTerm)
+                    if (targetLoc.isNotBlank()) add("$poiTerm $targetLoc".trim())
                 }
+                if (isEmpty()) add(brandedPoiQuery)
+            }.distinct()
+
+            // Try bounded nearby first, then wider bounded, then unbounded with locality so we get 2-3 places
+            val searchPasses: List<Double?> = if (target.searchRadiusMeters >= 20_000) {
+                listOf(0.45, null)
+            } else {
+                listOf(0.09, 0.28, null)
             }
-            val searchDeltas = if (target.searchRadiusMeters >= 20_000) listOf(0.40) else listOf(0.08, 0.25)
-            for (deltaDeg in searchDeltas) {
-                if (poiList.size >= maxItems) break
-                runCatching {
-                    val encoded = URLEncoder.encode(nominatimQuery, "UTF-8")
-                    val viewboxParam = if (refCoords != null) {
-                        "&viewbox=${refCoords.second - deltaDeg},${refCoords.first + deltaDeg},${refCoords.second + deltaDeg},${refCoords.first - deltaDeg}&bounded=1"
-                    } else {
-                        ""
-                    }
-                    val req = Request.Builder()
-                        .url("https://nominatim.openstreetmap.org/search?q=$encoded&format=json&addressdetails=1&extratags=1&limit=8$viewboxParam")
-                        .header("User-Agent", "OXY-4.1-Android-Agent (OpenSource Android AI; mr_gaming1141@github.com)")
-                        .build()
-                    val respStr = httpClient.newCall(req).execute().use { resp ->
-                        if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
-                    }
-                    if (respStr.isNotBlank()) {
-                        val arr = JSONArray(respStr)
-                        for (i in 0 until arr.length()) {
-                            val obj = arr.getJSONObject(i)
-                            val lat = obj.optDouble("lat", Double.NaN)
-                            val lon = obj.optDouble("lon", Double.NaN)
-                            val dispName = obj.optString("display_name", "")
-                            val named = obj.optString("name", "").ifBlank {
-                                dispName.substringBefore(',')
-                            }.trim()
-                            if (named.isBlank() || lat.isNaN() || lon.isNaN()) continue
+            outer@ for (nominatimQuery in nominatimQueries) {
+                for (deltaDeg in searchPasses) {
+                    if (distinctCount() >= maxItems) break@outer
+                    if (deltaDeg == null && targetLoc.isBlank() && !nominatimQuery.contains(" ")) continue
+                    runCatching {
+                        val encoded = URLEncoder.encode(nominatimQuery, "UTF-8")
+                        val viewboxParam = if (refCoords != null && deltaDeg != null) {
+                            "&viewbox=${refCoords.second - deltaDeg},${refCoords.first + deltaDeg},${refCoords.second + deltaDeg},${refCoords.first - deltaDeg}&bounded=1"
+                        } else {
+                            ""
+                        }
+                        val req = Request.Builder()
+                            .url("https://nominatim.openstreetmap.org/search?q=$encoded&format=json&addressdetails=1&extratags=1&limit=10$viewboxParam")
+                            .header("User-Agent", "OXY-4.1-Android-Agent (OpenSource Android AI; mr_gaming1141@github.com)")
+                            .build()
+                        val respStr = httpClient.newCall(req).execute().use { resp ->
+                            if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+                        }
+                        if (respStr.isNotBlank()) {
+                            val arr = JSONArray(respStr)
+                            for (i in 0 until arr.length()) {
+                                val obj = arr.getJSONObject(i)
+                                val lat = obj.optDouble("lat", Double.NaN)
+                                val lon = obj.optDouble("lon", Double.NaN)
+                                val dispName = obj.optString("display_name", "")
+                                val named = obj.optString("name", "").ifBlank {
+                                    dispName.substringBefore(',')
+                                }.trim()
+                                if (named.isBlank() || lat.isNaN() || lon.isNaN()) continue
 
-                            val dist = if (refCoords != null) {
-                                haversineDistanceKm(refCoords.first, refCoords.second, lat, lon)
-                            } else null
+                                val dist = if (refCoords != null) {
+                                    haversineDistanceKm(refCoords.first, refCoords.second, lat, lon)
+                                } else null
+                                // Skip wildly distant unbounded noise (> 120 km away when we have reference coords)
+                                if (dist != null && dist > 120.0) continue
 
-                            poiList.add(
-                                ParsedLocalPoi(
-                                    name = named,
-                                    address = dispName,
-                                    lat = lat,
-                                    lon = lon,
-                                    distanceKm = dist,
-                                    amenities = obj.optString("type", poiTerm).replace('_', ' '),
-                                    mapUrl = "https://www.openstreetmap.org/?mlat=$lat&mlon=$lon#map=15/$lat/$lon"
+                                poiList.add(
+                                    ParsedLocalPoi(
+                                        name = named,
+                                        address = dispName,
+                                        lat = lat,
+                                        lon = lon,
+                                        distanceKm = dist,
+                                        amenities = obj.optString("type", poiTerm).replace('_', ' '),
+                                        mapUrl = "https://www.openstreetmap.org/?mlat=$lat&mlon=$lon#map=15/$lat/$lon"
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Prioritize requested brand matches (e.g. HP / IndianOil / BPCL) when asked
-        val filtered = when (target.brandFilter) {
-            "HP" -> {
-                val matched = poiList.filter {
-                    it.name.contains("hp", ignoreCase = true) ||
-                        it.name.contains("hindustan", ignoreCase = true) ||
-                        it.amenities.contains("hp", ignoreCase = true)
-                }
-                if (matched.isNotEmpty()) matched else poiList
-            }
-            "Bharat Petroleum" -> {
-                val matched = poiList.filter {
-                    it.name.contains("bharat", ignoreCase = true) ||
-                        it.name.contains("bpcl", ignoreCase = true)
-                }
-                if (matched.isNotEmpty()) matched else poiList
-            }
-            "IndianOil" -> {
-                val matched = poiList.filter {
-                    it.name.contains("indian", ignoreCase = true) ||
-                        it.name.contains("iocl", ignoreCase = true)
-                }
-                if (matched.isNotEmpty()) matched else poiList
-            }
-            "Jio-bp" -> {
-                val matched = poiList.filter {
-                    it.name.contains("jio", ignoreCase = true) ||
-                        it.name.contains("reliance", ignoreCase = true)
-                }
-                if (matched.isNotEmpty()) matched else poiList
-            }
-            else -> poiList
-        }
-
-        return filtered
-            .distinctBy { it.name.lowercase(Locale.ROOT) }
-            .sortedBy { it.distanceKm ?: 999.0 }
-            .take(maxItems)
+        return rankAndPadLocalPois(
+            rawPois = poiList,
+            brandFilter = target.brandFilter,
+            maxItems = maxItems
+        )
     }
 
     private fun performLocalPoiSearch(
@@ -1278,7 +1555,8 @@ class OxyAgentTools(
         for (target in targets) {
             val osmPois = lookupSingleTargetPois(target, perTargetMax, userLocation)
             totalOsmPlaces += osmPois.size
-            val webFallback = if (osmPois.isEmpty()) {
+            // If OSM returned fewer than 2 results, also fetch DuckDuckGo web places as companion suggestions
+            val webFallback = if (osmPois.size < 2) {
                 val fallbackQuery = buildString {
                     if (!target.brandFilter.isNullOrBlank()) append(target.brandFilter).append(" ")
                     append(target.poiTerm)
@@ -1317,9 +1595,10 @@ class OxyAgentTools(
                     if (!target.brandFilter.isNullOrBlank()) append(target.brandFilter).append(" ")
                     append(target.poiTerm.replaceFirstChar { it.uppercaseChar() })
                 }
+                val userLocLabel = userLocation?.label.orEmpty()
                 val areaLabel = when {
                     target.locality.isNotBlank() -> " near ${target.locality.replaceFirstChar { c -> c.uppercaseChar() }}"
-                    !userLocation?.label.isNullOrBlank() -> " near ${userLocation!!.label}"
+                    userLocLabel.isNotBlank() -> " near $userLocLabel"
                     userLocation != null -> " near your location"
                     else -> ""
                 }
@@ -1341,25 +1620,35 @@ class OxyAgentTools(
                     }
                     pois.forEachIndexed { idx, poi ->
                         val distStr = poi.distanceKm?.let { String.format(Locale.US, "%.1f km away", it) } ?: "Nearby"
+                        val directionsUrl = buildGoogleMapsDirectionsUrl(poi.lat, poi.lon, userLocation)
                         appendLine("${idx + 1}. **${poi.name}** — **~$distStr**")
                         appendLine("   - Address: ${poi.address}")
                         if (poi.amenities.isNotBlank()) {
                             appendLine("   - Details: ${poi.amenities}")
                         }
-                        appendLine("   - Map: ${poi.mapUrl}")
+                        appendLine("   - Directions: [Get Directions on Google Maps]($directionsUrl) • [View Pin](${poi.mapUrl})")
                         val distTag = poi.distanceKm?.let { String.format(Locale.US, " (~%.1f km)", it) }.orEmpty()
-                        allSources.add(CitedSource(title = "${poi.name}$distTag", url = poi.mapUrl))
+                        allSources.add(CitedSource(title = "Directions: ${poi.name}$distTag", url = directionsUrl))
                     }
-                } else if (webItems.isNotEmpty()) {
-                    webItems.forEachIndexed { idx, item ->
-                        appendLine("${idx + 1}. **${item.title}**")
+                }
+                if (webItems.isNotEmpty()) {
+                    val startNum = pois.size + 1
+                    if (pois.isNotEmpty()) {
+                        appendLine()
+                        appendLine("#### More Nearby Matches")
+                    }
+                    webItems.take(maxOf(1, 3 - pois.size)).forEachIndexed { idx, item ->
+                        val dirQuery = "${item.title} ${target.locality.ifBlank { userLocLabel }}".trim()
+                        val dirUrl = buildGoogleMapsDirectionsUrlForQuery(dirQuery, userLocation)
+                        appendLine("${startNum + idx}. **${item.title}**")
                         if (item.snippet.isNotBlank()) {
                             appendLine("   - ${item.snippet}")
                         }
-                        appendLine("   - Source: ${item.url}")
-                        allSources.add(CitedSource(title = item.title, url = item.url))
+                        appendLine("   - Directions: [Get Directions on Google Maps]($dirUrl) • [Source](${item.url})")
+                        allSources.add(CitedSource(title = "Directions: ${item.title}", url = dirUrl))
                     }
-                } else {
+                }
+                if (pois.isEmpty() && webItems.isEmpty()) {
                     appendLine("- No live map or web matches found for $headingName$areaLabel right now.")
                 }
                 appendLine()
@@ -1370,54 +1659,267 @@ class OxyAgentTools(
             val labels = targets.joinToString(" + ") { t ->
                 if (!t.brandFilter.isNullOrBlank()) "${t.brandFilter} ${t.poiTerm}" else t.poiTerm
             }
-            "Found verified results for $labels (${allSources.size} sources)"
+            "Found verified results for $labels (${allSources.size} directions links)"
         } else {
             val first = targets.first()
-            "Found ${allSources.size} nearby ${first.poiTerm} places with km distances"
+            "Found ${allSources.size} nearby ${first.poiTerm} places with Google Maps directions"
         }
 
         return SingleToolOutput(
             summary = markdownReply,
             shortStatus = statusSummary,
             sources = allSources.distinctBy { it.url }.take(10),
-            directVerifiedReply = if (totalOsmPlaces > 0 || targets.size > 1) markdownReply else null
+            directVerifiedReply = if (totalOsmPlaces > 0 || targets.size > 1) markdownReply else null,
+            directVerifiedLabel = "Live Maps"
         )
     }
 
     /**
-     * Fast live factual grounding combining DuckDuckGo Instant Answer API, Wikipedia Summary,
-     * and DuckDuckGo web snippets so small on-device models answer knowledge queries accurately.
+     * Live Weather Lookup via zero-key Open-Meteo Forecast + Geocoding API.
+     */
+    private fun performWeatherLookup(
+        cityQuery: String,
+        userLocation: UserLocationFix?
+    ): SingleToolOutput {
+        return try {
+            var lat: Double? = null
+            var lon: Double? = null
+            var placeLabel = ""
+            var usedUserLocation = false
+            var usedApproxNetwork = false
+
+            // Defensive scrub so filler words like "live" or "check live" can NEVER geocode to Liverpool
+            val sanitizedCity = if (cityQuery.isNotBlank()) {
+                OxyPromptUnderstanding.extractWeatherLocation("weather in $cityQuery")
+            } else {
+                ""
+            }
+
+            if (sanitizedCity.isNotBlank()) {
+                val encoded = URLEncoder.encode(sanitizedCity, "UTF-8")
+                val geoReq = Request.Builder()
+                    .url("https://geocoding-api.open-meteo.com/v1/search?name=$encoded&count=1&language=en&format=json")
+                    .header("User-Agent", "OXY-4.1-Android-Agent")
+                    .build()
+                val geoBody = httpClient.newCall(geoReq).execute().use { resp ->
+                    if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+                }
+                if (geoBody.isNotBlank()) {
+                    val first = JSONObject(geoBody).optJSONArray("results")?.optJSONObject(0)
+                    if (first != null) {
+                        lat = first.optDouble("latitude")
+                        lon = first.optDouble("longitude")
+                        val name = first.optString("name", sanitizedCity)
+                        val admin = first.optString("admin1", "")
+                        val country = first.optString("country", "")
+                        placeLabel = listOf(name, admin, country).filter { it.isNotBlank() }.distinct().joinToString(", ")
+                    }
+                }
+            }
+
+            if (lat == null || lon == null) {
+                val effectiveLoc = userLocation ?: lookupApproxLocationByIpBlocking()
+                if (effectiveLoc != null) {
+                    lat = effectiveLoc.latitude
+                    lon = effectiveLoc.longitude
+                    placeLabel = effectiveLoc.label.ifBlank { "Your Location" }
+                    usedUserLocation = true
+                    usedApproxNetwork = effectiveLoc.isApproximate
+                }
+            }
+
+            if (lat == null || lon == null || !lat.isFinite() || !lon.isFinite()) {
+                return SingleToolOutput(error = "Could not determine your location for weather. Turn on Location/GPS or include a city name.")
+            }
+
+            val forecastUrl = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
+                "&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m" +
+                "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
+                "&timezone=auto&forecast_days=3"
+            val req = Request.Builder()
+                .url(forecastUrl)
+                .header("User-Agent", "OXY-4.1-Android-Agent")
+                .build()
+            val body = httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return SingleToolOutput(error = "Weather API returned HTTP ${resp.code}")
+                resp.body?.string().orEmpty()
+            }
+            val root = JSONObject(body)
+            val current = root.optJSONObject("current") ?: return SingleToolOutput(error = "Weather data unavailable")
+            val tempC = current.optDouble("temperature_2m", Double.NaN)
+            val feelsC = current.optDouble("apparent_temperature", Double.NaN)
+            val humidity = current.optInt("relative_humidity_2m", -1)
+            val windKph = current.optDouble("wind_speed_10m", Double.NaN)
+            val wmoCode = current.optInt("weather_code", -1)
+            val condition = describeWmoWeatherCode(wmoCode)
+
+            val daily = root.optJSONObject("daily")
+            val dates = daily?.optJSONArray("time")
+            val maxArr = daily?.optJSONArray("temperature_2m_max")
+            val minArr = daily?.optJSONArray("temperature_2m_min")
+            val rainArr = daily?.optJSONArray("precipitation_probability_max")
+            val codeArr = daily?.optJSONArray("weather_code")
+
+            val reply = buildString {
+                appendLine("### Weather in $placeLabel")
+                appendLine()
+                if (tempC.isFinite()) {
+                    val tempF = (tempC * 9.0 / 5.0) + 32.0
+                    appendLine("- **Now:** ${String.format(Locale.US, "%.1f°C", tempC)} (${String.format(Locale.US, "%.0f°F", tempF)}) — **$condition**")
+                }
+                if (feelsC.isFinite()) {
+                    appendLine("- **Feels like:** ${String.format(Locale.US, "%.1f°C", feelsC)}")
+                }
+                if (humidity >= 0) {
+                    appendLine("- **Humidity:** $humidity%")
+                }
+                if (windKph.isFinite()) {
+                    appendLine("- **Wind:** ${String.format(Locale.US, "%.1f km/h", windKph)}")
+                }
+                if (dates != null && maxArr != null && minArr != null && dates.length() > 0) {
+                    appendLine()
+                    appendLine("**3-Day Forecast**")
+                    for (i in 0 until minOf(dates.length(), 3)) {
+                        val dayLabel = when (i) {
+                            0 -> "Today"
+                            1 -> "Tomorrow"
+                            else -> dates.optString(i)
+                        }
+                        val hi = maxArr.optDouble(i, Double.NaN)
+                        val lo = minArr.optDouble(i, Double.NaN)
+                        val rain = rainArr?.optInt(i, -1) ?: -1
+                        val dayCond = describeWmoWeatherCode(codeArr?.optInt(i, -1) ?: -1)
+                        val rainSuffix = if (rain >= 0) " • Rain: $rain%" else ""
+                        if (hi.isFinite() && lo.isFinite()) {
+                            appendLine("- **$dayLabel:** ${String.format(Locale.US, "%.0f°C / %.0f°C", hi, lo)} ($dayCond$rainSuffix)")
+                        }
+                    }
+                }
+            }.trim()
+
+            SingleToolOutput(
+                summary = reply,
+                shortStatus = "Live weather for $placeLabel",
+                sources = listOf(CitedSource(title = "Open-Meteo Live Weather ($placeLabel)", url = "https://open-meteo.com/")),
+                directVerifiedReply = reply,
+                directVerifiedLabel = "Live Weather"
+            )
+        } catch (e: Exception) {
+            SingleToolOutput(error = "Weather lookup failed: ${e.localizedMessage ?: "Network error"}")
+        }
+    }
+
+    internal fun describeWmoWeatherCode(code: Int): String = when (code) {
+        0 -> "Clear sky"
+        1 -> "Mainly clear"
+        2 -> "Partly cloudy"
+        3 -> "Overcast"
+        45, 48 -> "Foggy"
+        51, 53, 55 -> "Drizzle"
+        56, 57 -> "Freezing drizzle"
+        61, 63, 65 -> "Rain"
+        66, 67 -> "Freezing rain"
+        71, 73, 75, 77 -> "Snow"
+        80, 81, 82 -> "Rain showers"
+        85, 86 -> "Snow showers"
+        95 -> "Thunderstorm"
+        96, 99 -> "Thunderstorm with hail"
+        else -> "Variable conditions"
+    }
+
+    /**
+     * Live Currency Conversion via zero-key open.er-api.com.
+     */
+    private fun performCurrencyLookup(amount: Double, fromCode: String, toCode: String): SingleToolOutput {
+        return try {
+            val req = Request.Builder()
+                .url("https://open.er-api.com/v6/latest/${URLEncoder.encode(fromCode, "UTF-8")}")
+                .header("User-Agent", "OXY-4.1-Android-Agent")
+                .build()
+            val body = httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return SingleToolOutput(error = "Exchange rate API returned HTTP ${resp.code}")
+                resp.body?.string().orEmpty()
+            }
+            val root = JSONObject(body)
+            val rates = root.optJSONObject("rates") ?: return SingleToolOutput(error = "Exchange rates missing")
+            if (!rates.has(toCode)) return SingleToolOutput(error = "Unsupported currency $toCode")
+            val unitRate = rates.optDouble(toCode, Double.NaN)
+            if (!unitRate.isFinite() || unitRate <= 0.0) return SingleToolOutput(error = "Invalid exchange rate")
+            val converted = amount * unitRate
+            val updatedAt = root.optString("time_last_update_utc", "").take(25)
+
+            val amountFmt = if (amount % 1.0 == 0.0) String.format(Locale.US, "%,.0f", amount) else String.format(Locale.US, "%,.2f", amount)
+            val convFmt = String.format(Locale.US, "%,.2f", converted)
+            val rateFmt = String.format(Locale.US, "%.4f", unitRate).trimEnd('0').trimEnd('.')
+
+            val reply = buildString {
+                appendLine("**$amountFmt $fromCode = $convFmt $toCode**")
+                appendLine()
+                appendLine("- Live exchange rate: `1 $fromCode = $rateFmt $toCode`")
+                if (updatedAt.isNotBlank()) {
+                    appendLine("- Updated: $updatedAt")
+                }
+            }.trim()
+
+            SingleToolOutput(
+                summary = reply,
+                shortStatus = "Live FX rate ($fromCode → $toCode)",
+                sources = listOf(CitedSource(title = "ExchangeRate-API ($fromCode/$toCode)", url = "https://www.exchangerate-api.com/")),
+                directVerifiedReply = reply,
+                directVerifiedLabel = "Live FX"
+            )
+        } catch (e: Exception) {
+            SingleToolOutput(error = "Currency lookup failed: ${e.localizedMessage ?: "Network error"}")
+        }
+    }
+
+    /**
+     * Fast live factual grounding combining DuckDuckGo Instant Answer API, Wikipedia REST Summary,
+     * and DuckDuckGo HTML/Lite web snippets so small on-device models answer knowledge queries accurately.
      */
     private suspend fun performSmartFactGrounding(query: String): SingleToolOutput = coroutineScope {
         val clean = query.trim().take(180)
+        val entityQuery = OxyPromptUnderstanding.stripHinglishQuestionBoilerplate(clean)
+
         val ddgInstantDeferred = async(Dispatchers.IO) {
-            runCatching { queryDuckDuckGoInstantAnswer(clean) }.getOrNull()
+            runCatching { queryDuckDuckGoInstantAnswer(entityQuery) }.getOrNull()
+                ?: if (entityQuery != clean) runCatching { queryDuckDuckGoInstantAnswer(clean) }.getOrNull() else null
         }
         val wikiDeferred = async(Dispatchers.IO) {
-            if (isEncyclopedicQuery(clean)) {
-                runCatching { queryWikipediaSearch(clean).take(2) }.getOrDefault(emptyList())
+            if (isEncyclopedicQuery(entityQuery)) {
+                val hits = runCatching { queryWikipediaSearch(entityQuery).take(2) }.getOrDefault(emptyList())
+                val enrichedSummary = hits.firstOrNull()?.let { first ->
+                    runCatching { queryWikipediaRestSummary(first.title) }.getOrNull()
+                }
+                enrichedSummary to hits
             } else {
-                emptyList()
+                null to emptyList()
             }
         }
         val webDeferred = async(Dispatchers.IO) {
-            runCatching { queryDuckDuckGoHtml(clean).take(3) }.getOrDefault(emptyList())
+            runCatching { queryDuckDuckGoResilient(entityQuery).take(3) }.getOrDefault(emptyList())
         }
 
         val instant = ddgInstantDeferred.await()
-        val wikiHits = wikiDeferred.await()
+        val (wikiSummary, wikiHits) = wikiDeferred.await()
         val webHits = webDeferred.await()
 
         val factLines = StringBuilder()
         val cited = mutableListOf<CitedSource>()
 
+        if (wikiSummary != null && wikiSummary.snippet.isNotBlank()) {
+            factLines.appendLine("PRIMARY ENCYCLOPEDIA SUMMARY (${wikiSummary.title}): ${wikiSummary.snippet}")
+            if (wikiSummary.url.startsWith("http")) {
+                cited.add(CitedSource(title = "Wikipedia: ${wikiSummary.title}", url = wikiSummary.url))
+            }
+        }
         if (instant != null && instant.snippet.isNotBlank()) {
-            factLines.appendLine("PRIMARY SUMMARY (${instant.title}): ${instant.snippet}")
+            factLines.appendLine("INSTANT FACT (${instant.title}): ${instant.snippet}")
             if (instant.url.startsWith("http")) {
                 cited.add(CitedSource(title = instant.title, url = instant.url))
             }
         }
-        wikiHits.forEach { hit ->
+        wikiHits.drop(if (wikiSummary != null) 1 else 0).forEach { hit ->
             if (hit.snippet.isNotBlank()) {
                 factLines.appendLine("- Wikipedia (${hit.title}): ${hit.snippet}")
                 cited.add(CitedSource(title = "Wikipedia: ${hit.title}", url = hit.url))
@@ -1464,7 +1966,13 @@ class OxyAgentTools(
         return SearchHit(title = heading, url = url, snippet = combined.take(900))
     }
 
-    private data class SearchHit(val title: String, val url: String, val snippet: String)
+    internal data class SearchHit(val title: String, val url: String, val snippet: String)
+
+    private fun queryDuckDuckGoResilient(query: String): List<SearchHit> {
+        val primary = runCatching { queryDuckDuckGoHtml(query) }.getOrDefault(emptyList())
+        if (primary.isNotEmpty()) return primary
+        return runCatching { queryDuckDuckGoLite(query) }.getOrDefault(emptyList())
+    }
 
     private fun queryDuckDuckGoHtml(query: String): List<SearchHit> {
         val body = FormBody.Builder()
@@ -1509,6 +2017,80 @@ class OxyAgentTools(
             }
         }
         return hits
+    }
+
+    private fun queryDuckDuckGoLite(query: String): List<SearchHit> {
+        val body = FormBody.Builder()
+            .add("q", query)
+            .add("kl", "in-en")
+            .build()
+        val req = Request.Builder()
+            .url("https://lite.duckduckgo.com/lite/")
+            .post(body)
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36")
+            .build()
+
+        val html = httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return emptyList()
+            resp.body?.string().orEmpty()
+        }
+        return parseDuckDuckGoLiteHtml(html)
+    }
+
+    internal fun parseDuckDuckGoLiteHtml(html: String): List<SearchHit> {
+        if (html.isBlank()) return emptyList()
+        val linkRegex = Regex(
+            """<a[^>]*class=['"]result-link['"][^>]*href=['"]([^'"]+)['"][^>]*>(.*?)</a>|<a[^>]*href=['"]([^'"]+)['"][^>]*class=['"]result-link['"][^>]*>(.*?)</a>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        )
+        val snippetRegex = Regex(
+            """<td[^>]*class=['"]result-snippet['"][^>]*>(.*?)</td>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        )
+        val links = linkRegex.findAll(html).toList()
+        val snippets = snippetRegex.findAll(html).toList()
+        val hits = mutableListOf<SearchHit>()
+        for (i in 0 until minOf(links.size, 6)) {
+            val m = links[i]
+            val rawHref = m.groupValues[1].ifBlank { m.groupValues[3] }
+            val rawTitle = m.groupValues[2].ifBlank { m.groupValues[4] }
+            val resolvedUrl = resolveDdgRedirect(rawHref)
+            val title = decodeHtmlEntities(rawTitle.replace(Regex("<[^>]+>"), "")).trim()
+            val snippet = snippets.getOrNull(i)?.groupValues?.getOrNull(1)
+                ?.let { decodeHtmlEntities(it.replace(Regex("<[^>]+>"), "")).trim() }
+                .orEmpty()
+            if (title.isNotBlank() && resolvedUrl.startsWith("http")) {
+                hits.add(SearchHit(title = title, url = resolvedUrl, snippet = snippet))
+            }
+        }
+        return hits
+    }
+
+    private fun queryWikipediaRestSummary(pageTitle: String): SearchHit? {
+        if (pageTitle.isBlank()) return null
+        val slug = URLEncoder.encode(pageTitle.trim().replace(" ", "_"), "UTF-8").replace("+", "%20")
+        val req = Request.Builder()
+            .url("https://en.wikipedia.org/api/rest_v1/page/summary/$slug")
+            .header("User-Agent", "OXY-4.1-Android-Agent")
+            .header("Accept", "application/json")
+            .build()
+        val jsonStr = httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            resp.body?.string().orEmpty()
+        }
+        if (jsonStr.isBlank()) return null
+        val root = JSONObject(jsonStr)
+        val type = root.optString("type", "")
+        if (type.equals("disambiguation", ignoreCase = true)) return null
+        val extract = root.optString("extract", "").trim()
+        if (extract.length < 30) return null
+        val title = root.optString("title", pageTitle).trim()
+        val canonicalUrl = root.optJSONObject("content_urls")
+            ?.optJSONObject("desktop")
+            ?.optString("page", "")
+            ?.takeIf { it.startsWith("http") }
+            ?: "https://en.wikipedia.org/wiki/$slug"
+        return SearchHit(title = title, url = canonicalUrl, snippet = extract.take(900))
     }
 
     private fun queryWikipediaSearch(query: String): List<SearchHit> {

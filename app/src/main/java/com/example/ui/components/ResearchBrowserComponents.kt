@@ -55,13 +55,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Summarize
 import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material.icons.rounded.Visibility
@@ -76,6 +80,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -95,9 +100,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -106,6 +113,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.agent.OxyBrowserUrlSanitizer
+import com.example.agent.ResearchBrowserPane
 import com.example.agent.ResearchBrowserState
 import com.example.agent.ResearchPageEntry
 import com.example.agent.ResearchPageStatus
@@ -328,6 +336,13 @@ fun ResearchBrowserSheet(
     onSummarizePage: (url: String, title: String, domText: String) -> Unit,
     onAskAboutPage: (url: String, title: String, domText: String) -> Unit,
     onFetchReaderText: (suspend (String) -> Pair<String, String>?)? = null,
+    sideBrainEnabled: Boolean = true,
+    onToggleSideBrainEnabled: (Boolean) -> Unit = {},
+    onSelectPane: (ResearchBrowserPane) -> Unit = {},
+    onRunSideBrainMission: (goal: String, includeCurrentPage: Boolean, forceWebBrowse: Boolean, keepInBackground: Boolean) -> Unit = { _, _, _, _ -> },
+    onAnalyzePageWithSideBrain: (url: String, title: String, domText: String) -> Unit = { _, _, _ -> },
+    onStopSideBrain: () -> Unit = {},
+    onSendSideBrainToChat: () -> Unit = {},
     renderWebView: Boolean = true
 ) {
     val palette = OxyTheme.palette
@@ -585,6 +600,120 @@ fun ResearchBrowserSheet(
                 }
             }
 
+            // Segmented pane switcher: AI Browser | Gemini Side Brain
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+            ) {
+                val isBrowserPane = state.activePane == ResearchBrowserPane.BROWSER
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (isBrowserPane) palette.surfaceHigh else palette.surface,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isBrowserPane) palette.geminiBlue.copy(alpha = 0.7f) else palette.borderSubtle
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable { onSelectPane(ResearchBrowserPane.BROWSER) }
+                        .testTag("browser_pane_tab")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.TravelExplore,
+                            contentDescription = null,
+                            tint = if (isBrowserPane) palette.geminiBlue else palette.textSecondary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "AI Browser",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (isBrowserPane) palette.textPrimary else palette.textSecondary
+                        )
+                    }
+                }
+
+                val isSideBrainPane = state.activePane == ResearchBrowserPane.SIDE_BRAIN
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (isSideBrainPane) palette.geminiSurface else palette.surface,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isSideBrainPane || state.sideBrain.isRunning) palette.geminiCyan.copy(alpha = 0.75f) else palette.borderSubtle
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable { onSelectPane(ResearchBrowserPane.SIDE_BRAIN) }
+                        .testTag("side_brain_pane_tab")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 10.dp)
+                    ) {
+                        if (state.sideBrain.isRunning) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(13.dp),
+                                color = palette.geminiCyan,
+                                strokeWidth = 1.8.dp
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = if (isSideBrainPane || sideBrainEnabled) palette.geminiCyan else palette.textSecondary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Gemini Side Brain",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (isSideBrainPane) palette.textPrimary else palette.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (state.sideBrain.hasUnreadResult && !isSideBrainPane) {
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(palette.geminiCyan)
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (state.activePane == ResearchBrowserPane.SIDE_BRAIN) {
+                GeminiSideBrainPane(
+                    state = state,
+                    isOnline = isOnline,
+                    sideBrainEnabled = sideBrainEnabled,
+                    onToggleSideBrainEnabled = onToggleSideBrainEnabled,
+                    onRunMission = onRunSideBrainMission,
+                    onStopMission = onStopSideBrain,
+                    onSendToChat = onSendSideBrainToChat,
+                    onAnalyzeActivePage = {
+                        extractDomAndInvoke(onAnalyzePageWithSideBrain)
+                    },
+                    onOpenSourceUrl = { url ->
+                        onSelectPane(ResearchBrowserPane.BROWSER)
+                        onNavigate(url)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                )
+            } else {
             // Clean Chrome/Gemini-style omnibox capsule
             Surface(
                 shape = RoundedCornerShape(22.dp),
@@ -967,7 +1096,6 @@ fun ResearchBrowserSheet(
                                     }
                                     settings.javaScriptEnabled = true
                                     settings.domStorageEnabled = true
-                                    settings.databaseEnabled = false
                                     settings.loadsImagesAutomatically = true
                                     settings.loadWithOverviewMode = true
                                     settings.useWideViewPort = true
@@ -1184,10 +1312,31 @@ fun ResearchBrowserSheet(
                 Spacer(modifier = Modifier.weight(1f))
 
                 OutlinedButton(
+                    onClick = { extractDomAndInvoke(onAnalyzePageWithSideBrain) },
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, palette.geminiCyan.copy(alpha = 0.6f)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier.testTag("browser_gemini_analyze_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = "Analyze with Gemini Side Brain",
+                        tint = palette.geminiCyan,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "Gemini",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = palette.textPrimary
+                    )
+                }
+
+                OutlinedButton(
                     onClick = { extractDomAndInvoke(onAskAboutPage) },
                     shape = RoundedCornerShape(18.dp),
                     border = BorderStroke(1.dp, palette.border),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     modifier = Modifier.testTag("browser_ask_page_button")
                 ) {
                     Text(
@@ -1204,7 +1353,7 @@ fun ResearchBrowserSheet(
                         containerColor = palette.accentCta,
                         contentColor = palette.onAccentCta
                     ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     modifier = Modifier.testTag("browser_summarize_page_button")
                 ) {
                     Icon(
@@ -1212,14 +1361,489 @@ fun ResearchBrowserSheet(
                         contentDescription = null,
                         modifier = Modifier.size(15.dp)
                     )
-                    Spacer(modifier = Modifier.width(5.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = "Summarize Page",
+                        text = "Summarize",
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold)
                     )
                 }
             }
+            }
         }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GeminiSideBrainPane(
+    state: ResearchBrowserState,
+    isOnline: Boolean,
+    sideBrainEnabled: Boolean,
+    onToggleSideBrainEnabled: (Boolean) -> Unit,
+    onRunMission: (goal: String, includeCurrentPage: Boolean, forceWebBrowse: Boolean, keepInBackground: Boolean) -> Unit,
+    onStopMission: () -> Unit,
+    onSendToChat: () -> Unit,
+    onAnalyzeActivePage: () -> Unit,
+    onOpenSourceUrl: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = OxyTheme.palette
+    val clipboard = LocalClipboardManager.current
+    val sb = state.sideBrain
+    var missionInput by remember(sb.activeGoal) { mutableStateOf(sb.activeGoal) }
+    var forceWebBrowse by remember { mutableStateOf(true) }
+    var copiedFeedback by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copiedFeedback) {
+        if (copiedFeedback) {
+            delay(1500L)
+            copiedFeedback = false
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // Side Brain Background Toggle Card
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = palette.surface,
+            border = BorderStroke(
+                1.dp,
+                if (sideBrainEnabled) palette.geminiCyan.copy(alpha = 0.45f) else palette.borderSubtle
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(palette.geminiSurface)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = "Gemini Side Brain",
+                        tint = palette.geminiCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Background Gemini Side Brain",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = palette.textPrimary
+                    )
+                    Text(
+                        text = if (sideBrainEnabled) {
+                            "Auto-assists in background AI Browser via Firebase AI Logic"
+                        } else {
+                            "Paused — running 100% local on-device only"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.textSecondary
+                    )
+                }
+                Switch(
+                    checked = sideBrainEnabled,
+                    onCheckedChange = onToggleSideBrainEnabled,
+                    modifier = Modifier.testTag("side_brain_enabled_switch")
+                )
+            }
+        }
+
+        // Mission Launcher
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = palette.surface,
+            border = BorderStroke(1.dp, palette.borderSubtle),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.padding(14.dp)
+            ) {
+                Text(
+                    text = "Launch Background Browser Mission",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = palette.textPrimary
+                )
+
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = palette.bg,
+                    border = BorderStroke(1.dp, palette.borderSubtle),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                        if (missionInput.isEmpty()) {
+                            Text(
+                                text = "Ask Gemini Side Brain to research the web, build HTML/code, or verify facts in background…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.textTertiary
+                            )
+                        }
+                        BasicTextField(
+                            value = missionInput,
+                            onValueChange = { missionInput = it },
+                            textStyle = MaterialTheme.typography.bodySmall.copy(color = palette.textPrimary),
+                            cursorBrush = SolidColor(palette.geminiCyan),
+                            maxLines = 4,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("side_brain_mission_input")
+                        )
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (forceWebBrowse) palette.geminiSurface else palette.bg,
+                        border = BorderStroke(
+                            1.dp,
+                            if (forceWebBrowse) palette.geminiBlue.copy(alpha = 0.7f) else palette.borderSubtle
+                        ),
+                        modifier = Modifier
+                            .clickable { forceWebBrowse = !forceWebBrowse }
+                            .testTag("side_brain_web_browse_chip")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.TravelExplore,
+                                contentDescription = null,
+                                tint = if (forceWebBrowse) palette.geminiBlue else palette.textSecondary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = if (forceWebBrowse) "Web Crawl On" else "Direct Think",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (forceWebBrowse) palette.textPrimary else palette.textSecondary
+                            )
+                        }
+                    }
+
+                    if (state.currentUrl != ResearchBrowserState.DEFAULT_HOME_URL) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = palette.bg,
+                            border = BorderStroke(1.dp, palette.borderSubtle),
+                            modifier = Modifier
+                                .clickable(onClick = onAnalyzeActivePage)
+                                .testTag("side_brain_analyze_tab_button")
+                        ) {
+                            Text(
+                                text = "Read Open Tab",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.geminiCyan,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (sb.isRunning) {
+                        OutlinedButton(
+                            onClick = onStopMission,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, palette.red.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("side_brain_stop_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Stop,
+                                contentDescription = "Stop Side Brain",
+                                tint = palette.red,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text("Stop", color = palette.red)
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                onRunMission(missionInput, true, forceWebBrowse, false)
+                            },
+                            enabled = isOnline && missionInput.isNotBlank(),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = palette.accentCta,
+                                contentColor = palette.onAccentCta
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("side_brain_run_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Run Here", style = MaterialTheme.typography.labelMedium)
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                onRunMission(missionInput, true, forceWebBrowse, true)
+                            },
+                            enabled = isOnline && missionInput.isNotBlank(),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, palette.geminiCyan.copy(alpha = 0.7f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("side_brain_run_background_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = palette.geminiCyan,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "Run Background",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Live Status Strip
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(palette.geminiSurface)
+                .padding(horizontal = 12.dp, vertical = 9.dp)
+        ) {
+            if (sb.isRunning) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    color = palette.geminiCyan,
+                    strokeWidth = 2.dp
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = palette.geminiCyan,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+            Text(
+                text = sb.statusText,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                color = palette.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (sb.modelUsed.isNotBlank()) {
+                Text(
+                    text = sb.modelUsed,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.geminiCyan
+                )
+            }
+        }
+
+        // Real Error Display (never hidden or mocked)
+        if (!isOnline || !sb.errorMessage.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = palette.redContainer,
+                border = BorderStroke(1.dp, palette.red.copy(alpha = 0.4f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CloudOff,
+                        contentDescription = null,
+                        tint = palette.red,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = if (!isOnline) {
+                            "Offline — reconnect to run Gemini Side Brain."
+                        } else {
+                            sb.errorMessage.orEmpty()
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textPrimary
+                    )
+                }
+            }
+        }
+
+        // Sources discovered by Side Brain
+        if (sb.sources.isNotEmpty()) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+            ) {
+                sb.sources.forEachIndexed { idx, src ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.surface,
+                        border = BorderStroke(1.dp, palette.borderSubtle),
+                        modifier = Modifier
+                            .clickable { onOpenSourceUrl(src.url) }
+                            .testTag("side_brain_source_$idx")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Language,
+                                contentDescription = null,
+                                tint = palette.geminiBlue,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = src.title.ifBlank { OxyBrowserUrlSanitizer.extractDisplayDomain(src.url) }.take(28),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Output card
+        val outputText = sb.displayOutput
+        if (outputText.isNotBlank()) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = palette.surface,
+                border = BorderStroke(1.dp, palette.borderSubtle),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("side_brain_output_card")
+            ) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(14.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Gemini Side Brain Output",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = palette.geminiCyan,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = palette.surfaceHigh,
+                            modifier = Modifier
+                                .clickable {
+                                    clipboard.setText(AnnotatedString(outputText))
+                                    copiedFeedback = true
+                                }
+                                .testTag("side_brain_copy_button")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentCopy,
+                                    contentDescription = "Copy output",
+                                    tint = palette.textPrimary,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = if (copiedFeedback) "Copied" else "Copy",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.textPrimary
+                                )
+                            }
+                        }
+
+                        if (!sb.isRunning) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = palette.accentCta,
+                                modifier = Modifier
+                                    .clickable(onClick = onSendToChat)
+                                    .testTag("side_brain_send_to_chat_button")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.Send,
+                                        contentDescription = "Insert into chat",
+                                        tint = palette.onAccentCta,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "Use in Chat",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = palette.onAccentCta
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = palette.borderSubtle)
+
+                    SelectionContainer {
+                        Text(
+                            text = outputText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textPrimary
+                        )
+                    }
+                }
             }
         }
     }

@@ -18,8 +18,30 @@ data class ResearchPageEntry(
     val status: ResearchPageStatus = ResearchPageStatus.DISCOVERED
 )
 
+enum class ResearchBrowserPane {
+    BROWSER,
+    SIDE_BRAIN
+}
+
+data class GeminiSideBrainState(
+    val isRunning: Boolean = false,
+    val statusText: String = "Idle — ready to browse & think in background",
+    val activeGoal: String = "",
+    val modelUsed: String = "",
+    val streamingOutput: String = "",
+    val completedOutput: String = "",
+    val sources: List<com.example.data.model.CitedSource> = emptyList(),
+    val errorMessage: String? = null,
+    val hasUnreadResult: Boolean = false,
+    val lastUpdatedMs: Long = 0L
+) {
+    val displayOutput: String
+        get() = if (isRunning && streamingOutput.isNotBlank()) streamingOutput else completedOutput
+}
+
 data class ResearchBrowserState(
     val isOpen: Boolean = false,
+    val activePane: ResearchBrowserPane = ResearchBrowserPane.BROWSER,
     val watchLiveEnabled: Boolean = false,
     val currentUrl: String = DEFAULT_HOME_URL,
     val pageTitle: String = "OXY Research Browser",
@@ -32,7 +54,8 @@ data class ResearchBrowserState(
     val canGoForward: Boolean = false,
     val errorMessage: String? = null,
     val extractedPageText: String = "",
-    val navigationNonce: Long = 0L
+    val navigationNonce: Long = 0L,
+    val sideBrain: GeminiSideBrainState = GeminiSideBrainState()
 ) {
     companion object {
         const val DEFAULT_HOME_URL = "https://duckduckgo.com/"

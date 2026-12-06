@@ -283,7 +283,7 @@ fun ArtifactsCanvasSheet(
     val canHtmlPreview = remember(canvas.language, canvas.editedCode) {
         isHtmlPreviewable(canvas.language, canvas.editedCode)
     }
-    var activeTabIsPreview by remember(canvas.messageId) {
+    var activeTabIsPreview by remember(canvas.messageId, canvas.language, canvas.originalCode) {
         mutableStateOf(canHtmlPreview)
     }
     val hasUnsavedChanges = canvas.editedCode != canvas.originalCode
@@ -528,7 +528,6 @@ fun ArtifactsCanvasSheet(
                                         }
                                         settings.javaScriptEnabled = true
                                         settings.domStorageEnabled = true
-                                        settings.databaseEnabled = false
                                         settings.allowFileAccess = false
                                         settings.allowContentAccess = false
                                         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
