@@ -1084,6 +1084,7 @@ fun OxyRootApp(
                         appliedPatches = appliedPatches,
                         activeCanvas = activeCanvas,
                         onToggleDeepThink = { viewModel.toggleDeepThink() },
+                        onSelectResponseStyle = { style -> viewModel.selectResponseStyle(style) },
                         onSwitchBranch = { msg, idx -> viewModel.switchMessageBranch(msg, idx) },
                         onApplyPatch = { msgId, patch -> viewModel.applyDiffPatch(msgId, patch) },
                         onUndoPatch = { msgId, patchId -> viewModel.undoDiffPatch(msgId, patchId) },

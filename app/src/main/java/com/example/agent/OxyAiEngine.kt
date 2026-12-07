@@ -7,6 +7,7 @@ import com.example.core.UserLocationFix
 import com.example.data.model.AgentPersona
 import com.example.data.model.ChatMessage
 import com.example.data.model.MemoryFact
+import com.example.data.model.OxyResponseStyle
 import com.example.data.model.OxySettings
 import com.example.data.model.OxyToolMode
 import kotlinx.coroutines.CancellationException
@@ -30,7 +31,8 @@ data class GenerationOutcome(
     val targetPatchMessageId: String? = null,
     val inputTokens: Int = 0,
     val outputTokens: Int = 0,
-    val reasoningTrace: String = ""
+    val reasoningTrace: String = "",
+    val thinkingElapsedMs: Long = 0L
 )
 
 data class FittedPromptContext(
@@ -90,7 +92,9 @@ class OxyAiEngine(
         onStatsUpdate: suspend (tokensPerSec: Float, elapsedMs: Long) -> Unit = { _, _ -> },
         onTokenDelta: suspend (accumulatedText: String) -> Unit
     ): GenerationOutcome {
-        val isGreeting = OxyDiffPatchEngine.isSimpleGreetingOrAck(userPrompt)
+        val pendingCodeOffer = OxyGeminiSideBrain.hasPendingCodeOfferInHistory(recentHistory)
+        val isBuildAuth = OxyGeminiSideBrain.isBuildAuthorizationReply(userPrompt)
+        val isGreeting = OxyDiffPatchEngine.isSimpleGreetingOrAck(userPrompt) && !pendingCodeOffer && !isBuildAuth
         val latestArtifact = if (isGreeting) null else OxyDiffPatchEngine.findLatestCodeArtifact(recentHistory)
         val usePatchMode = OxyDiffPatchEngine.shouldUseDiffPatchPrompt(userPrompt, latestArtifact)
 
@@ -168,7 +172,8 @@ class OxyAiEngine(
                 styleAndLanguageDirective = analysis.styleAndLanguageDirective,
                 userPrompt = userPrompt,
                 hasActiveProject = hasActiveProject,
-                uiThemeId = effectiveUiThemeId
+                uiThemeId = effectiveUiThemeId,
+                responseStyle = settings.responseStyle
             )
         }
 
@@ -967,7 +972,8 @@ class OxyAiEngine(
         styleAndLanguageDirective: String? = null,
         userPrompt: String = "",
         hasActiveProject: Boolean = false,
-        uiThemeId: String = "obsidian_glass"
+        uiThemeId: String = "obsidian_glass",
+        responseStyle: OxyResponseStyle = OxyResponseStyle.NORMAL
     ): String {
         val isDefaultCore = persona.id == "builtin_oxy_core"
         val isCodingPersona = persona.id == "builtin_code_architect" ||
@@ -1051,6 +1057,11 @@ class OxyAiEngine(
                 if (isNotEmpty()) append("\n")
                 append("[WORKSPACE] Project Workspace active. Use the saved folder files below as ground truth. Output ONLY complete updated/new file(s) using ```lang file=\"filename.ext\" with full runnable code. NEVER emit empty fences or SEARCH/REPLACE stubs.")
             }
+            if (responseStyle.promptDirective.isNotBlank()) {
+                if (isNotEmpty()) append("\n")
+                append("[STYLE] ")
+                append(responseStyle.promptDirective)
+            }
             if (!styleAndLanguageDirective.isNullOrBlank()) {
                 if (isNotEmpty()) append("\n")
                 append("[CONSTRAINTS] Follow strictly: ")
@@ -1119,9 +1130,13 @@ class OxyAiEngine(
         internal fun shouldAttachProjectContext(
             userPrompt: String,
             discipline: PromptDiscipline,
-            hasFocusedProjectFile: Boolean = false
+            hasFocusedProjectFile: Boolean = false,
+            recentHistory: List<ChatMessage> = emptyList()
         ): Boolean {
-            if (OxyDiffPatchEngine.isSimpleGreetingOrAck(userPrompt)) return false
+            val isPureGreeting = OxyDiffPatchEngine.isSimpleGreetingOrAck(userPrompt) &&
+                !OxyGeminiSideBrain.hasPendingCodeOfferInHistory(recentHistory) &&
+                !OxyGeminiSideBrain.isBuildAuthorizationReply(userPrompt)
+            if (isPureGreeting) return false
             if (OxyGeminiSideBrain.isIdentityQuestion(userPrompt)) return false
             if (discipline in setOf(PromptDiscipline.CODING, PromptDiscipline.DEBUGGING, PromptDiscipline.PATCH_FIX)) {
                 return true
@@ -1528,8 +1543,17 @@ class OxyAiEngine(
             if (OxyPromptUnderstanding.isFollowUpDependentOnHistory(userPrompt)) {
                 return cleanHistory.takeLast(6)
             }
-            // Standalone coding build (e.g. "Make a calculator"): give 100% of KV window to clean code output
-            if (discipline == PromptDiscipline.CODING) return emptyList()
+            // Standalone coding build (e.g. "Make a calculator"): give 100% of KV window to clean code output,
+            // EXCEPT when the user is confirming a pending proposal ("all", "do it", "yes") so the model sees what to build.
+            if (discipline == PromptDiscipline.CODING) {
+                return if (OxyGeminiSideBrain.hasPendingCodeOfferInHistory(cleanHistory) ||
+                    OxyGeminiSideBrain.isBuildAuthorizationReply(userPrompt)
+                ) {
+                    cleanHistory.takeLast(4)
+                } else {
+                    emptyList()
+                }
+            }
             // Standalone fresh factual/web query: skip unrelated older turns so 1B–3B stays laser-focused
             if (hasFreshToolContext) return emptyList()
             // Standalone general question: keep at most 1 recent exchange for light continuity

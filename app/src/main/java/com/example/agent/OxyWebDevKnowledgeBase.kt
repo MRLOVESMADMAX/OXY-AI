@@ -276,10 +276,15 @@ object OxyWebDevKnowledgeBase {
         return """
         <style data-oxy-ui-polish="1">
         ${t.cssVariablesSnippet}
-        *, *::before, *::after { box-sizing: border-box; }
-        html, body {
+        *, *::before, *::after { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+        html {
+          height: 100%;
+          -webkit-text-size-adjust: 100%;
+          overscroll-behavior-y: contain;
+        }
+        body {
           margin: 0;
-          padding: 16px;
+          padding: 16px 16px calc(32px + env(safe-area-inset-bottom, 0px) + var(--oxy-kb-inset, 0px));
           min-height: 100dvh;
           display: flex;
           flex-direction: column;
@@ -288,10 +293,15 @@ object OxyWebDevKnowledgeBase {
           background: radial-gradient(circle at top, ${t.surfaceHex} 0%, ${t.bgHex} 72%) !important;
           color: var(--text) !important;
           font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif !important;
+          line-height: 1.45;
           -webkit-font-smoothing: antialiased;
+          overscroll-behavior-y: contain;
+          touch-action: manipulation;
         }
-        button, input[type="button"], input[type="submit"] {
+        button, [role="button"], input[type="button"], input[type="submit"] {
           min-height: 50px;
+          min-width: 48px;
+          padding: 12px 16px;
           border-radius: 14px !important;
           border: 1px solid var(--border) !important;
           background: var(--surface-2) !important;
@@ -299,11 +309,33 @@ object OxyWebDevKnowledgeBase {
           font-size: 1.05rem;
           font-weight: 600;
           cursor: pointer;
+          touch-action: manipulation;
+          user-select: none;
           transition: transform 0.12s ease, background 0.15s ease, box-shadow 0.15s ease;
           -webkit-tap-highlight-color: transparent;
         }
         button:hover { filter: brightness(1.12); }
-        button:active { transform: scale(0.95); }
+        button:active { transform: scale(0.96); }
+        input:not([type="button"]):not([type="submit"]), textarea, select {
+          min-height: 48px;
+          font-size: 16px;
+          padding: 12px 14px;
+          border-radius: 14px;
+          touch-action: manipulation;
+        }
+        :where(.chat-messages, .messages, .chat-log, .chat-body) {
+          overflow-y: auto;
+          -webkit-overflow-scrolling: touch;
+          overscroll-behavior-y: contain;
+          scroll-behavior: smooth;
+          padding-bottom: 16px;
+        }
+        :where(.chat-input, .chat-footer, .chat-composer, .composer, .input-bar) {
+          position: sticky;
+          bottom: 0;
+          padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px) + var(--oxy-kb-inset, 0px));
+          gap: 10px;
+        }
         button[data-op], button.operator, button.equal, button.equals, button[value="="] {
           background: linear-gradient(135deg, var(--accent), var(--accent-2)) !important;
           color: #081018 !important;

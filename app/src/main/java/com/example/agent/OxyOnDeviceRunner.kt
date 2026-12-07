@@ -316,7 +316,8 @@ class OxyOnDeviceRunner(context: Context) {
             null
         }
         val noRepeatNgramConfig = if (isCodingTask) {
-            NoRepeatNgramConfig(noRepeatNgramSize = 4, windowSize = 64)
+            // 12-token n-gram window blocks degenerate line/sentence loops without banning valid repeated HTML tags or CSS rules
+            NoRepeatNgramConfig(noRepeatNgramSize = 12, windowSize = 96)
         } else {
             null
         }

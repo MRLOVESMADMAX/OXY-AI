@@ -12,6 +12,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.DailyTokenEntry
 import com.example.data.model.LocalAccountProfile
+import com.example.data.model.OxyResponseStyle
 import com.example.data.model.OxySettings
 import com.example.data.model.OxyThemeMode
 import com.example.data.model.OxyTokenUsageStats
@@ -65,6 +66,7 @@ class OxySettingsRepository(private val context: Context) {
         val API_PUBLIC_ENDPOINT_URL = stringPreferencesKey("api_public_endpoint_url")
         val GEMINI_SIDE_BRAIN_ENABLED = booleanPreferencesKey("gemini_side_brain_enabled")
         val MAX_CONTEXT_MIGRATED_V63 = booleanPreferencesKey("max_context_migrated_v63")
+        val RESPONSE_STYLE = stringPreferencesKey("response_style")
     }
 
     val settingsFlow: Flow<OxySettings> = context.oxySettingsDataStore.data
@@ -101,7 +103,8 @@ class OxySettingsRepository(private val context: Context) {
                 remoteServerName = prefs[Keys.REMOTE_SERVER_NAME] ?: "",
                 remoteModelName = prefs[Keys.REMOTE_MODEL_NAME] ?: "",
                 localDeviceId = prefs[Keys.LOCAL_DEVICE_ID] ?: "",
-                geminiSideBrainEnabled = prefs[Keys.GEMINI_SIDE_BRAIN_ENABLED] ?: true
+                geminiSideBrainEnabled = prefs[Keys.GEMINI_SIDE_BRAIN_ENABLED] ?: true,
+                responseStyle = OxyResponseStyle.safeValueOf(prefs[Keys.RESPONSE_STYLE])
             )
         }
 
@@ -362,6 +365,12 @@ class OxySettingsRepository(private val context: Context) {
     suspend fun updateGeminiSideBrainEnabled(enabled: Boolean) {
         context.oxySettingsDataStore.edit {
             it[Keys.GEMINI_SIDE_BRAIN_ENABLED] = enabled
+        }
+    }
+
+    suspend fun updateResponseStyle(style: OxyResponseStyle) {
+        context.oxySettingsDataStore.edit {
+            it[Keys.RESPONSE_STYLE] = style.name
         }
     }
 

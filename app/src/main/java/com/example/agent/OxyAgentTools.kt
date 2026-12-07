@@ -79,7 +79,12 @@ class OxyAgentTools(
                 (isBrowserAction ||
                     (OxyPromptUnderstanding.containsAnyWordOrPhrase(lower, deepResearchPhrases) &&
                         !isLocalPoiQuery(effectivePrompt))))
-        val hasLiveSearchIntent = OxyPromptUnderstanding.containsAnyWordOrPhrase(lower, liveWebSearchPhrases) ||
+        val isPureCodingWithoutWebCues = OxyPromptUnderstanding.isCodingPrompt(lower) &&
+            !OxyPromptUnderstanding.containsAnyWordOrPhrase(
+                lower,
+                listOf("latest news", "news today", "weather", "forecast", "price", "search the web", "search online", "google ", "look up", "changelog", "release", "latest version")
+            )
+        val hasLiveSearchIntent = (!isPureCodingWithoutWebCues && OxyPromptUnderstanding.containsAnyWordOrPhrase(lower, liveWebSearchPhrases)) ||
             (OxyPromptUnderstanding.containsWord(lower, "latest") && OxyPromptUnderstanding.containsWord(lower, "news")) ||
             OxyPromptUnderstanding.isWeatherQuery(effectivePrompt) ||
             OxyPromptUnderstanding.extractCurrencyConversion(effectivePrompt) != null ||

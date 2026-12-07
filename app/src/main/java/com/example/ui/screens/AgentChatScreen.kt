@@ -54,6 +54,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
@@ -73,6 +74,7 @@ import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.TravelExplore
@@ -90,6 +92,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -134,6 +137,7 @@ import com.example.core.OxyLocationService
 import com.example.data.model.AgentPersona
 import com.example.data.model.AttachedDocument
 import com.example.data.model.ChatMessage
+import com.example.data.model.OxyResponseStyle
 import com.example.data.model.OxySettings
 import com.example.data.model.OxyToolMode
 import com.example.data.model.PromptTemplate
@@ -142,6 +146,7 @@ import com.example.ui.components.ArtifactsCanvasSheet
 import com.example.ui.components.CitedSourcesRow
 import com.example.ui.components.LiveAiBrowsingCard
 import com.example.ui.components.LiveHtmlPreviewSheet
+import com.example.ui.components.LiveThinkingCard
 import com.example.ui.components.LocationRequestSheet
 import com.example.ui.components.ResearchBrowserSheet
 import com.example.ui.components.RichMarkdownContent
@@ -247,6 +252,7 @@ fun AgentChatScreen(
     appliedPatches: Map<String, AppliedPatchSnapshot> = emptyMap(),
     activeCanvas: CanvasArtifactState? = null,
     onToggleDeepThink: () -> Unit = {},
+    onSelectResponseStyle: (OxyResponseStyle) -> Unit = {},
     onSwitchBranch: (ChatMessage, Int) -> Unit = { _, _ -> },
     onApplyPatch: (String, CodePatchBlock) -> Unit = { _, _ -> },
     onUndoPatch: (String, String) -> Unit = { _, _ -> },
@@ -296,6 +302,7 @@ fun AgentChatScreen(
     var editingUserMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var showAttachToolsSheet by remember { mutableStateOf(false) }
     var showTemplateSheet by remember { mutableStateOf(false) }
+    var showStyleSheet by remember { mutableStateOf(false) }
     var showVoiceOverlay by remember { mutableStateOf(false) }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -672,6 +679,7 @@ fun AgentChatScreen(
                         onOpenResearchBrowser(null, null, null)
                     },
                     onToggleDeepThink = onToggleDeepThink,
+                    onOpenStylePicker = { showStyleSheet = true },
                     onResetToolMode = { onSelectToolMode(OxyToolMode.AUTO) },
                     onVoiceClick = {
                         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -1043,6 +1051,82 @@ fun AgentChatScreen(
                     }
                 }
                 Spacer(modifier = Modifier.height(8.dp))
+            }
+        }
+    }
+
+    if (showStyleSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showStyleSheet = false },
+            containerColor = palette.sidebarBg
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 18.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Response Style",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = palette.textPrimary
+                )
+                Text(
+                    text = "Shape how OXY 4.1 writes and reasons — zero extra latency.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textSecondary
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                OxyResponseStyle.entries.forEach { style ->
+                    val selected = composerState.responseStyle == style
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (selected) palette.greenSoft else palette.composerBg,
+                        border = BorderStroke(
+                            1.dp,
+                            if (selected) palette.green.copy(alpha = 0.50f) else palette.borderSubtle
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable {
+                                onSelectResponseStyle(style)
+                                showStyleSheet = false
+                            }
+                            .testTag("response_style_option_${style.name.lowercase()}")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = style.label,
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
+                                    color = if (selected) palette.green else palette.textPrimary
+                                )
+                                Text(
+                                    text = style.subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.textSecondary
+                                )
+                            }
+                            if (selected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "Selected",
+                                    tint = palette.green,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
             }
         }
     }
@@ -1508,6 +1592,14 @@ private fun ChatGptStreamingRow(
             )
         }
 
+        if (draft.thinkingText.isNotBlank()) {
+            LiveThinkingCard(
+                thinkingText = draft.thinkingText,
+                thinkingElapsedMs = draft.thinkingElapsedMs,
+                isStillThinking = draft.partialText.isBlank()
+            )
+        }
+
         if (draft.partialText.isNotBlank()) {
             RichMarkdownContent(
                 markdown = draft.partialText,
@@ -1539,6 +1631,7 @@ private fun ChatGptFloatingComposer(
     onToggleDeepResearch: () -> Unit,
     onOpenBrowser: () -> Unit,
     onToggleDeepThink: () -> Unit,
+    onOpenStylePicker: () -> Unit,
     onResetToolMode: () -> Unit,
     onVoiceClick: () -> Unit,
     onOpenVoiceMode: () -> Unit,
@@ -1558,7 +1651,7 @@ private fun ChatGptFloatingComposer(
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 12.dp)
     ) {
         Surface(
             shape = capsuleShape,
@@ -1688,6 +1781,25 @@ private fun ChatGptFloatingComposer(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = palette.surfaceHigh,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .size(40.dp)
+                            .clickable(onClick = onOpenAttachSheet)
+                            .testTag("composer_plus_button")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = "Attachments and tools",
+                                tint = palette.textPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1695,24 +1807,6 @@ private fun ChatGptFloatingComposer(
                             .weight(1f)
                             .horizontalScroll(rememberScrollState())
                     ) {
-                        Surface(
-                            shape = CircleShape,
-                            color = palette.surfaceHigh,
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clickable(onClick = onOpenAttachSheet)
-                                .testTag("composer_plus_button")
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Add,
-                                    contentDescription = "Attachments and tools",
-                                    tint = palette.textPrimary,
-                                    modifier = Modifier.size(19.dp)
-                                )
-                            }
-                        }
-
                         val searchActive = composerState.selectedToolMode == OxyToolMode.SEARCH
                         val researchActive = composerState.selectedToolMode == OxyToolMode.DEEP_RESEARCH
                         val customToolMode = composerState.selectedToolMode != OxyToolMode.AUTO &&
@@ -1724,11 +1818,13 @@ private fun ChatGptFloatingComposer(
                                 shape = RoundedCornerShape(18.dp),
                                 color = palette.geminiSurface,
                                 border = BorderStroke(1.dp, palette.blue.copy(alpha = 0.45f)),
-                                modifier = Modifier.clickable(onClick = onResetToolMode)
+                                modifier = Modifier
+                                    .heightIn(min = 36.dp)
+                                    .clickable(onClick = onResetToolMode)
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp)
                                 ) {
                                     Text(
                                         text = composerState.selectedToolMode.label,
@@ -1740,7 +1836,7 @@ private fun ChatGptFloatingComposer(
                                         imageVector = Icons.Rounded.Close,
                                         contentDescription = "Clear tool mode",
                                         tint = palette.blue,
-                                        modifier = Modifier.size(13.dp)
+                                        modifier = Modifier.size(14.dp)
                                     )
                                 }
                             }
@@ -1754,20 +1850,21 @@ private fun ChatGptFloatingComposer(
                                 if (searchActive) palette.blue.copy(alpha = 0.50f) else palette.borderSubtle
                             ),
                             modifier = Modifier
+                                .heightIn(min = 36.dp)
                                 .clickable(onClick = onToggleWebSearch)
                                 .testTag("composer_search_toggle")
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Language,
                                     contentDescription = "Toggle web search",
                                     tint = if (searchActive) palette.blue else palette.textSecondary,
-                                    modifier = Modifier.size(14.dp)
+                                    modifier = Modifier.size(15.dp)
                                 )
-                                Spacer(modifier = Modifier.width(4.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
                                 Text(
                                     text = "Search",
                                     style = MaterialTheme.typography.labelSmall,
@@ -1784,20 +1881,21 @@ private fun ChatGptFloatingComposer(
                                 if (researchActive) palette.blue.copy(alpha = 0.55f) else palette.borderSubtle
                             ),
                             modifier = Modifier
+                                .heightIn(min = 36.dp)
                                 .clickable(onClick = onToggleDeepResearch)
                                 .testTag("composer_research_toggle")
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.TravelExplore,
                                     contentDescription = "Toggle Deep Research",
                                     tint = if (researchActive) palette.blue else palette.textSecondary,
-                                    modifier = Modifier.size(14.dp)
+                                    modifier = Modifier.size(15.dp)
                                 )
-                                Spacer(modifier = Modifier.width(4.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
                                 Text(
                                     text = "Research",
                                     style = MaterialTheme.typography.labelSmall,
@@ -1815,24 +1913,57 @@ private fun ChatGptFloatingComposer(
                                 if (deepThinkActive) palette.green.copy(alpha = 0.55f) else palette.borderSubtle
                             ),
                             modifier = Modifier
+                                .heightIn(min = 36.dp)
                                 .clickable(onClick = onToggleDeepThink)
                                 .testTag("composer_deep_think_toggle")
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Psychology,
                                     contentDescription = "Toggle Deep Think",
                                     tint = if (deepThinkActive) palette.green else palette.textSecondary,
-                                    modifier = Modifier.size(14.dp)
+                                    modifier = Modifier.size(15.dp)
                                 )
-                                Spacer(modifier = Modifier.width(4.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
                                 Text(
                                     text = "Think",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (deepThinkActive) palette.green else palette.textPrimary
+                                )
+                            }
+                        }
+
+                        val customStyleActive = composerState.responseStyle != OxyResponseStyle.NORMAL
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = if (customStyleActive) palette.greenSoft else palette.surfaceHigh.copy(alpha = 0.55f),
+                            border = BorderStroke(
+                                1.dp,
+                                if (customStyleActive) palette.green.copy(alpha = 0.55f) else palette.borderSubtle
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 36.dp)
+                                .clickable(onClick = onOpenStylePicker)
+                                .testTag("composer_style_picker")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Tune,
+                                    contentDescription = "Choose response style",
+                                    tint = if (customStyleActive) palette.green else palette.textSecondary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = composerState.responseStyle.shortLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (customStyleActive) palette.green else palette.textPrimary
                                 )
                             }
                         }
@@ -1845,28 +1976,30 @@ private fun ChatGptFloatingComposer(
                         IconButton(
                             onClick = onVoiceClick,
                             modifier = Modifier
-                                .size(36.dp)
+                                .minimumInteractiveComponentSize()
+                                .size(40.dp)
                                 .testTag("voice_input_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Mic,
                                 contentDescription = "Voice dictation",
                                 tint = palette.textSecondary,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(21.dp)
                             )
                         }
 
                         IconButton(
                             onClick = onOpenVoiceMode,
                             modifier = Modifier
-                                .size(36.dp)
+                                .minimumInteractiveComponentSize()
+                                .size(40.dp)
                                 .testTag("hands_free_voice_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.GraphicEq,
                                 contentDescription = "Hands-free voice chat",
                                 tint = palette.textSecondary,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(21.dp)
                             )
                         }
 
@@ -1877,7 +2010,8 @@ private fun ChatGptFloatingComposer(
                             color = if (sendEnabled) palette.accentCta else palette.surfaceHigh,
                             modifier = Modifier
                                 .padding(start = 2.dp)
-                                .size(36.dp)
+                                .minimumInteractiveComponentSize()
+                                .size(42.dp)
                                 .clickable(enabled = sendEnabled) {
                                     if (isStreaming) onStop() else onSend()
                                 }
@@ -1888,7 +2022,7 @@ private fun ChatGptFloatingComposer(
                                     imageVector = if (isStreaming) Icons.Rounded.Stop else Icons.Rounded.ArrowUpward,
                                     contentDescription = if (isStreaming) "Stop generating" else "Send message",
                                     tint = if (sendEnabled) palette.onAccentCta else palette.textTertiary,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(21.dp)
                                 )
                             }
                         }

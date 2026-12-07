@@ -929,18 +929,37 @@ class OxyIntelligenceUpgradeTest {
         assertTrue(OxyOnDeviceRunner.isCompactFastGemmaModel("/data/user/0/app/files/gemma3-1b-it-int4.task"))
         assertFalse(OxyOnDeviceRunner.isCompactFastGemmaModel("Qwen3-1.7B_dynamic_wi4b32_afp32.litertlm"))
 
-        // Non-Deep-Think turns on ALL models select ultra-fast flash-lite primary for 100+ tok/s
-        val (fastPrimary, fastFallback) = OxyGeminiSideBrain.selectCloudPrimaryAndFallback(
+        // Trivial greetings/acks use ultra-fast flash-lite primary with hydrogen fallback
+        val (casualPrimary, casualFallback) = OxyGeminiSideBrain.selectCloudPrimaryAndFallback(
             deepThinkEnabled = false,
-            preferUltraFastStreaming = true
+            preferUltraFastStreaming = true,
+            turnIntent = com.example.agent.CloudTurnIntent.CASUAL_ACK_OR_GREETING
         )
-        assertEquals("gemini-3.5-flash-lite", fastPrimary)
-        assertEquals("gemini-4-hydrogen", fastFallback)
+        assertEquals("gemini-3.5-flash-lite", casualPrimary)
+        assertEquals("gemini-4-hydrogen", casualFallback)
+
+        // Real Q&A and coding turns ALWAYS use flagship gemini-4-hydrogen (fast LOW default) with flash-lite failover
+        val (qaPrimary, qaFallback) = OxyGeminiSideBrain.selectCloudPrimaryAndFallback(
+            deepThinkEnabled = false,
+            preferUltraFastStreaming = true,
+            turnIntent = com.example.agent.CloudTurnIntent.QUESTION_OR_DISCUSSION
+        )
+        assertEquals("gemini-4-hydrogen", qaPrimary)
+        assertEquals("gemini-3.5-flash-lite", qaFallback)
+
+        val (codePrimary, codeFallback) = OxyGeminiSideBrain.selectCloudPrimaryAndFallback(
+            deepThinkEnabled = false,
+            preferUltraFastStreaming = true,
+            turnIntent = com.example.agent.CloudTurnIntent.CODE_OR_UI_REQUEST
+        )
+        assertEquals("gemini-4-hydrogen", codePrimary)
+        assertEquals("gemini-3.5-flash-lite", codeFallback)
 
         // Deep Think turns use high-reasoning hydrogen primary
         val (dtPrimary, _) = OxyGeminiSideBrain.selectCloudPrimaryAndFallback(
             deepThinkEnabled = true,
-            preferUltraFastStreaming = true
+            preferUltraFastStreaming = true,
+            turnIntent = com.example.agent.CloudTurnIntent.CODE_OR_UI_REQUEST
         )
         assertEquals("gemini-4-hydrogen", dtPrimary)
     }
@@ -1523,6 +1542,119 @@ class OxyIntelligenceUpgradeTest {
         )
         assertTrue(errWithEvidence.webEvidence.contains("Kotlin 2.2"))
         assertEquals(1, errWithEvidence.sources.size)
+    }
+
+    @Test
+    fun casualAndShorthandConfirmationsImmediatelyAuthorizeCodeGenerationWithoutLooping() {
+        val sideBrain = OxyGeminiSideBrain()
+        val corePersona = com.example.data.model.OxyBuiltInDefaults.builtInPersonas.first()
+        val pendingProposalHistory = listOf(
+            ChatMessage(id = "u1", role = "user", content = "make a calculator"),
+            ChatMessage(
+                id = "a1",
+                role = "assistant",
+                content = "Got it! I can include advanced math functions, history log, keyboard support, and dark/light mode. Would you like me to generate the complete HTML, CSS, and JavaScript code package now?"
+            )
+        )
+        assertTrue(
+            "Proposal asking to generate HTML/CSS/JS must be detected as a pending code offer",
+            OxyGeminiSideBrain.hasPendingCodeOfferInHistory(pendingProposalHistory)
+        )
+
+        val confirmationReplies = listOf(
+            "all",
+            "do it",
+            "make it",
+            "yes",
+            "ok",
+            "go ahead",
+            "confirm",
+            "build it",
+            "no other preference just built it",
+            "all confirm now do stop yap",
+            "genrate from scratch",
+            "normal features"
+        )
+        for (reply in confirmationReplies) {
+            assertEquals(
+                "Expected CODE_OR_UI_REQUEST for confirmation '$reply'",
+                com.example.agent.CloudTurnIntent.CODE_OR_UI_REQUEST,
+                OxyGeminiSideBrain.classifyCloudTurnIntent(
+                    prompt = reply,
+                    recentHistory = pendingProposalHistory
+                )
+            )
+            val analysis = OxyPromptUnderstanding.analyzePrompt(
+                userPrompt = reply,
+                toolMode = OxyToolMode.AUTO,
+                recentHistory = pendingProposalHistory
+            )
+            assertEquals(
+                "Expected local OxyTaskIntent.CODING for confirmation '$reply'",
+                com.example.agent.OxyTaskIntent.CODING,
+                analysis.intent
+            )
+            val retainedHistory = OxyAiEngine.selectRelevantHistory(
+                userPrompt = reply,
+                isGreeting = false,
+                usePatchMode = false,
+                hasFreshToolContext = false,
+                recentHistory = pendingProposalHistory,
+                discipline = OxyAiEngine.PromptDiscipline.CODING
+            )
+            assertTrue(
+                "Local engine must keep recent proposal history on confirmed build '$reply'",
+                retainedHistory.isNotEmpty()
+            )
+        }
+
+        val confirmedPrompt = sideBrain.buildMainChatPrompt(
+            userPrompt = "do it",
+            toolMode = OxyToolMode.AUTO,
+            toolContext = "",
+            persona = corePersona,
+            activeMemories = emptyList(),
+            recentHistory = pendingProposalHistory,
+            activeProjectContext = null,
+            userLocation = null,
+            preferredWebUiThemeId = "obsidian_glass"
+        )
+        assertTrue(
+            "Confirmed coding turn must include EXECUTION DIRECTIVE",
+            confirmedPrompt.contains("EXECUTION DIRECTIVE")
+        )
+        assertFalse(
+            "Confirmed coding turn must never contain old refusal gate text",
+            confirmedPrompt.contains("Do NOT output HTML or code files unless explicitly requested", ignoreCase = true)
+        )
+        assertFalse(
+            "Confirmed coding turn must never ask user to explicitly confirm",
+            confirmedPrompt.contains("Please explicitly confirm", ignoreCase = true)
+        )
+
+        // Contrast: after code has ALREADY been delivered, "ok"/"got it"/"thanks" stays a casual ack
+        val deliveredCodeHistory = listOf(
+            ChatMessage(id = "u1", role = "user", content = "make a calculator"),
+            ChatMessage(
+                id = "a1",
+                role = "assistant",
+                content = "Here is your calculator.\n```html\n<!DOCTYPE html><html><body><div>0</div></body></html>\n```"
+            )
+        )
+        assertFalse(
+            "Completed HTML delivery with no follow-up offer must NOT be treated as a pending offer",
+            OxyGeminiSideBrain.hasPendingCodeOfferInHistory(deliveredCodeHistory)
+        )
+        for (postAck in listOf("ok", "got it", "thanks")) {
+            assertEquals(
+                "Post-delivery '$postAck' must stay CASUAL_ACK_OR_GREETING",
+                com.example.agent.CloudTurnIntent.CASUAL_ACK_OR_GREETING,
+                OxyGeminiSideBrain.classifyCloudTurnIntent(
+                    prompt = postAck,
+                    recentHistory = deliveredCodeHistory
+                )
+            )
+        }
     }
 }
 

@@ -81,8 +81,10 @@ object OxyDiffPatchEngine {
     private val NON_ACK_ACTION_TERMS = setOf(
         "code", "html", "css", "js", "javascript", "kotlin", "python", "java", "sql",
         "app", "website", "webpage", "ui", "component", "file", "script", "function",
-        "build", "create", "make", "write", "edit", "fix", "debug", "patch", "repair",
-        "update", "change", "continue", "resume", "explain", "what", "why", "who",
+        "build", "built", "create", "make", "write", "generate", "genrate", "edit",
+        "fix", "debug", "patch", "repair", "update", "change", "continue", "resume",
+        "confirm", "confirmed", "scratch", "proceed", "ahead", "start", "feature",
+        "features", "banao", "karo", "explain", "what", "why", "who",
         "where", "when", "which", "search", "find", "calculate", "solve", "translate",
         "summarize", "compare", "list"
     )

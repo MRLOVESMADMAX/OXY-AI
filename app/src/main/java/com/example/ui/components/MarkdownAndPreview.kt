@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -62,9 +63,11 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.WarningAmber
+import kotlinx.coroutines.delay
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -762,6 +765,13 @@ private fun CodeStudioCard(
     val isSubstantialArtifact = lineCount >= 6 || code.length >= 200 || !fileName.isNullOrBlank()
     var userToggledCode by remember { mutableStateOf(false) }
     var codeExpanded by remember { mutableStateOf(!isSubstantialArtifact) }
+    var copiedRecently by remember { mutableStateOf(false) }
+    LaunchedEffect(copiedRecently) {
+        if (copiedRecently) {
+            delay(1600L)
+            copiedRecently = false
+        }
+    }
     LaunchedEffect(isSubstantialArtifact) {
         if (!userToggledCode && isSubstantialArtifact) {
             codeExpanded = false
@@ -942,12 +952,15 @@ private fun CodeStudioCard(
                     )
 
                     ArtifactActionChip(
-                        label = "Copy",
-                        icon = Icons.Rounded.ContentCopy,
-                        accent = palette.textSecondary,
-                        emphasized = false,
+                        label = if (copiedRecently) "Copied" else "Copy",
+                        icon = if (copiedRecently) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                        accent = if (copiedRecently) palette.green else palette.textSecondary,
+                        emphasized = copiedRecently,
                         palette = palette,
-                        onClick = onCopy,
+                        onClick = {
+                            copiedRecently = true
+                            onCopy()
+                        },
                         modifier = Modifier.testTag("copy_code_button_$cardIndex")
                     )
 
@@ -1077,21 +1090,24 @@ private fun CodeStudioCard(
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
-                                .clickable(onClick = onCopy)
+                                .clickable {
+                                    copiedRecently = true
+                                    onCopy()
+                                }
                                 .padding(horizontal = 6.dp, vertical = 4.dp)
                                 .testTag("copy_code_button_$cardIndex")
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.ContentCopy,
+                                imageVector = if (copiedRecently) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                                 contentDescription = "Copy code",
-                                tint = Color(0xFFB3B9C5),
+                                tint = if (copiedRecently) Color(0xFF10A37F) else Color(0xFFB3B9C5),
                                 modifier = Modifier.size(14.dp)
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = "Copy",
+                                text = if (copiedRecently) "Copied" else "Copy",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFFB3B9C5)
+                                color = if (copiedRecently) Color(0xFF10A37F) else Color(0xFFB3B9C5)
                             )
                         }
 
@@ -1173,6 +1189,119 @@ private fun ArtifactActionChip(
 }
 
 @Composable
+fun LiveThinkingCard(
+    thinkingText: String,
+    thinkingElapsedMs: Long,
+    isStillThinking: Boolean,
+    modifier: Modifier = Modifier
+) {
+    if (thinkingText.isBlank()) return
+    val palette = OxyTheme.palette
+    var expanded by remember { mutableStateOf(true) }
+    val durationLabel = if (thinkingElapsedMs >= 1000L) {
+        String.format(Locale.US, "%.1fs", thinkingElapsedMs / 1000f)
+    } else if (thinkingElapsedMs > 0L) {
+        "${thinkingElapsedMs}ms"
+    } else {
+        ""
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = palette.surface,
+        border = BorderStroke(
+            1.dp,
+            if (isStillThinking) palette.green.copy(alpha = 0.40f) else palette.borderSubtle
+        ),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("live_thinking_card")
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    if (isStillThinking) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(13.dp),
+                            color = palette.green,
+                            strokeWidth = 1.8.dp
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Psychology,
+                            contentDescription = "Extended Thinking",
+                            tint = palette.green,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                    Text(
+                        text = when {
+                            isStillThinking && durationLabel.isNotBlank() -> "Thinking… $durationLabel"
+                            isStillThinking -> "Thinking…"
+                            durationLabel.isNotBlank() -> "Thought for $durationLabel"
+                            else -> "Thought process"
+                        },
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                        color = if (isStillThinking) palette.green else palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (expanded) "Collapse thinking" else "Expand thinking",
+                    tint = palette.textTertiary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(animationSpec = spring()),
+                exit = shrinkVertically(animationSpec = spring())
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                        .height(IntrinsicSize.Min)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(2.5.dp)
+                            .fillMaxHeight()
+                            .background(palette.green.copy(alpha = 0.45f), RoundedCornerShape(2.dp))
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(max = 180.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        Text(
+                            text = thinkingText,
+                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
+                            color = palette.textSecondary
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun AgentTraceAccordion(
     steps: List<AgentTraceStep>,
     isRunning: Boolean,
@@ -1182,11 +1311,23 @@ fun AgentTraceAccordion(
     if (steps.isEmpty()) return
     val palette = OxyTheme.palette
     var expanded by remember(isRunning) { mutableStateOf(isRunning) }
-    val totalMs = steps.sumOf { it.durationMs }
-    val durationLabel = if (totalMs >= 1000L) {
-        String.format(Locale.US, "%.1fs", totalMs / 1000f)
+    val reasoningStep = steps.firstOrNull { step ->
+        step.title.contains("Extended Thinking", ignoreCase = true) ||
+            step.title.contains("Reasoning", ignoreCase = true)
+    }
+    val hasReasoningTrace = reasoningStep != null || steps.any { step ->
+        step.title.contains("Deep Think", ignoreCase = true) ||
+            step.detail.contains("Deep Think", ignoreCase = true)
+    }
+    val displayDurationMs = if (reasoningStep != null && reasoningStep.durationMs > 0L) {
+        reasoningStep.durationMs
     } else {
-        "${totalMs}ms"
+        steps.sumOf { it.durationMs }
+    }
+    val durationLabel = if (displayDurationMs >= 1000L) {
+        String.format(Locale.US, "%.1fs", displayDurationMs / 1000f)
+    } else {
+        "${displayDurationMs}ms"
     }
 
     Column(modifier = modifier.fillMaxWidth()) {
@@ -1211,11 +1352,14 @@ fun AgentTraceAccordion(
                         strokeWidth = 1.8.dp
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                }
-                val hasReasoningTrace = steps.any { step ->
-                    step.title.contains("Deep Think", ignoreCase = true) ||
-                        step.title.contains("Reasoning", ignoreCase = true) ||
-                        step.detail.contains("Deep Think", ignoreCase = true)
+                } else if (hasReasoningTrace) {
+                    Icon(
+                        imageVector = Icons.Rounded.Psychology,
+                        contentDescription = null,
+                        tint = palette.green,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
                 }
                 Text(
                     text = when {
@@ -1273,69 +1417,115 @@ fun AgentTraceAccordion(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                     steps.forEach { step ->
-                        Row(
-                            verticalAlignment = Alignment.Top,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            when (step.status) {
-                                TraceStepStatus.RUNNING -> CircularProgressIndicator(
-                                    modifier = Modifier
-                                        .padding(top = 3.dp)
-                                        .size(11.dp),
-                                    color = palette.green,
-                                    strokeWidth = 1.6.dp
-                                )
-                                TraceStepStatus.DONE -> Icon(
-                                    imageVector = Icons.Rounded.Check,
-                                    contentDescription = "Done",
-                                    tint = palette.green,
-                                    modifier = Modifier
-                                        .padding(top = 2.dp)
-                                        .size(13.dp)
-                                )
-                                TraceStepStatus.ERROR -> Icon(
-                                    imageVector = Icons.Rounded.ErrorOutline,
-                                    contentDescription = "Error",
-                                    tint = palette.red,
-                                    modifier = Modifier
-                                        .padding(top = 2.dp)
-                                        .size(13.dp)
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Column(modifier = Modifier.weight(1f)) {
+                        val isThinkingStep = step.title.contains("Extended Thinking", ignoreCase = true) ||
+                            step.title.contains("Reasoning", ignoreCase = true)
+                        if (isThinkingStep && step.detail.isNotBlank()) {
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Psychology,
+                                        contentDescription = "Extended Thinking",
+                                        tint = palette.green,
+                                        modifier = Modifier.size(14.dp)
+                                    )
                                     Text(
                                         text = step.title,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = palette.textPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = palette.textPrimary
                                     )
-                                    if (step.durationMs > 0L) {
-                                        Spacer(modifier = Modifier.width(8.dp))
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(IntrinsicSize.Min)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(2.5.dp)
+                                            .fillMaxHeight()
+                                            .background(palette.green.copy(alpha = 0.45f), RoundedCornerShape(2.dp))
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    SelectionContainer(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = if (step.durationMs >= 1000L) {
-                                                String.format(Locale.US, "%.1fs", step.durationMs / 1000f)
-                                            } else {
-                                                "${step.durationMs}ms"
-                                            },
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = palette.textTertiary
+                                            text = step.detail,
+                                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
+                                            color = palette.textSecondary
                                         )
                                     }
                                 }
-                                if (step.detail.isNotBlank()) {
-                                    Text(
-                                        text = step.detail,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.textSecondary
+                            }
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.Top,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                when (step.status) {
+                                    TraceStepStatus.RUNNING -> CircularProgressIndicator(
+                                        modifier = Modifier
+                                            .padding(top = 3.dp)
+                                            .size(11.dp),
+                                        color = palette.green,
+                                        strokeWidth = 1.6.dp
                                     )
+                                    TraceStepStatus.DONE -> Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "Done",
+                                        tint = palette.green,
+                                        modifier = Modifier
+                                            .padding(top = 2.dp)
+                                            .size(13.dp)
+                                    )
+                                    TraceStepStatus.ERROR -> Icon(
+                                        imageVector = Icons.Rounded.ErrorOutline,
+                                        contentDescription = "Error",
+                                        tint = palette.red,
+                                        modifier = Modifier
+                                            .padding(top = 2.dp)
+                                            .size(13.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = step.title,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = palette.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (step.durationMs > 0L) {
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text(
+                                                text = if (step.durationMs >= 1000L) {
+                                                    String.format(Locale.US, "%.1fs", step.durationMs / 1000f)
+                                                } else {
+                                                    "${step.durationMs}ms"
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = palette.textTertiary
+                                            )
+                                        }
+                                    }
+                                    if (step.detail.isNotBlank()) {
+                                        Text(
+                                            text = step.detail,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = palette.textSecondary
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1623,27 +1813,36 @@ internal fun buildSafeHtmlPreviewDocument(rawHtml: String): String {
     val hasInlineStyle = styleMatches.isNotEmpty()
     val inlineStyleLength = styleMatches.sumOf { it.groupValues[1].trim().length }
 
-    // Zero-specificity baseline ensures Chromium NEVER paints invisible #000000 black text over #090D16 dark canvas
-    // when author styles are truncated or omit body text color, while explicit light/dark author CSS still overrides cleanly.
+    // Zero-specificity mobile-first Android WebView baseline:
+    // - Enforces >= 48px touch targets, 16px input font floor (prevents auto-zoom), and zero tap delay
+    // - Adds safe-area + dynamic virtual keyboard clearance (--oxy-kb-inset) and smooth native scrolling
+    // - Keeps zero specificity (:where) so explicit author light/dark designs override cleanly
     val contrastSafetyCss = """
         <style data-oxy-contrast-base>
-        :where(*) { box-sizing: border-box; }
-        :where(html, body) { margin: 0; padding: 16px; min-height: 100vh; background-color: #090d16; color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+        :root { --oxy-kb-inset: 0px; --oxy-safe-bottom: env(safe-area-inset-bottom, 0px); }
+        :where(*, *::before, *::after) { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+        :where(html) { -webkit-text-size-adjust: 100%; height: 100%; overscroll-behavior-y: contain; }
+        :where(body) { margin: 0; padding: 16px 16px calc(32px + var(--oxy-safe-bottom) + var(--oxy-kb-inset)); min-height: 100dvh; background-color: #090d16; color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; line-height: 1.45; -webkit-font-smoothing: antialiased; overscroll-behavior-y: contain; touch-action: manipulation; }
         :where(h1, h2, h3, h4, p, span, div, label, li, td, th) { color: inherit; }
-        :where(button, input, textarea, select) { color: #f8fafc; background: #1e293b; border: 1px solid #334155; border-radius: 10px; }
+        :where(button, [role="button"], input[type="button"], input[type="submit"], a.btn) { min-height: 48px; min-width: 48px; padding: 12px 16px; color: #f8fafc; background: #1e293b; border: 1px solid #334155; border-radius: 12px; font-size: 1rem; touch-action: manipulation; user-select: none; transition: transform 0.12s ease, opacity 0.12s ease; }
+        :where(button:active, [role="button"]:active) { transform: scale(0.97); opacity: 0.88; }
+        :where(input, textarea, select) { min-height: 48px; font-size: 16px; padding: 12px 14px; color: #f8fafc; background: #1e293b; border: 1px solid #334155; border-radius: 12px; touch-action: manipulation; }
         :where(a) { color: #38bdf8; }
+        :where(.chat-container, .chat-app, .chat-wrapper) { display: flex; flex-direction: column; min-height: 100dvh; width: 100%; }
+        :where(.chat-messages, .messages, .chat-log, .chat-body, .message-list) { flex: 1 1 auto; overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior-y: contain; scroll-behavior: smooth; padding-bottom: 16px; }
+        :where(.chat-input, .chat-footer, .chat-composer, .composer, .input-bar) { position: sticky; bottom: 0; padding-bottom: calc(12px + var(--oxy-safe-bottom) + var(--oxy-kb-inset)); gap: 10px; }
         </style>
     """.trimIndent()
 
     val fallbackCss = """
         <style data-oxy-fallback>
         :where(html, body) { display: flex; flex-direction: column; align-items: center; justify-content: center; }
-        :where(.calculator, .container, .card, main) { width: 100%; max-width: 360px; background: #1e293b; border: 1px solid #334155; border-radius: 18px; padding: 16px; box-shadow: 0 14px 36px rgba(0,0,0,0.4); }
+        :where(.calculator, .container, .card, main) { width: 100%; max-width: 420px; background: #1e293b; border: 1px solid #334155; border-radius: 18px; padding: 16px; box-shadow: 0 14px 36px rgba(0,0,0,0.4); }
         :where(.calculator) { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
-        :where(.calculator input, #display) { grid-column: 1 / -1; width: 100%; padding: 14px 12px; font-size: 1.5rem; text-align: right; border-radius: 12px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; margin-bottom: 6px; }
-        :where(button) { padding: 14px 10px; font-size: 1rem; font-weight: 600; border-radius: 12px; border: 1px solid #334155; background: #334155; color: #f8fafc; cursor: pointer; }
-        :where(button:active) { opacity: 0.82; transform: scale(0.98); }
-        :where(input, textarea, select) { width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; }
+        :where(.calculator input, #display) { grid-column: 1 / -1; width: 100%; min-height: 56px; padding: 14px 12px; font-size: 1.5rem; text-align: right; border-radius: 12px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; margin-bottom: 6px; }
+        :where(button) { min-height: 48px; min-width: 48px; padding: 14px 12px; font-size: 1rem; font-weight: 600; border-radius: 12px; border: 1px solid #334155; background: #334155; color: #f8fafc; cursor: pointer; touch-action: manipulation; }
+        :where(button:active) { opacity: 0.84; transform: scale(0.97); }
+        :where(input, textarea, select) { width: 100%; min-height: 48px; font-size: 16px; padding: 12px 14px; border-radius: 12px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; }
         </style>
     """.trimIndent()
 
@@ -1655,11 +1854,32 @@ internal fun buildSafeHtmlPreviewDocument(rawHtml: String): String {
             if(!box){
               box=document.createElement('div');
               box.id='oxy-js-err';
-              box.style.cssText='position:fixed;left:8px;right:8px;bottom:8px;z-index:99999;background:#7f1d1d;color:#fecaca;font:12px/1.4 monospace;padding:8px 10px;border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,.4);word-break:break-word;';
+              box.style.cssText='position:fixed;left:8px;right:8px;bottom:calc(8px + var(--oxy-kb-inset,0px));z-index:99999;background:#7f1d1d;color:#fecaca;font:12px/1.4 monospace;padding:8px 10px;border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,.4);word-break:break-word;';
               (document.body||document.documentElement).appendChild(box);
             }
             box.textContent='Error: '+msg;
           }
+          function updateKbInset(){
+            try{
+              var vv=window.visualViewport;
+              var inset=vv?Math.max(0,Math.round(window.innerHeight-vv.height-vv.offsetTop)):0;
+              document.documentElement.style.setProperty('--oxy-kb-inset',inset+'px');
+            }catch(_){}
+          }
+          if(window.visualViewport){
+            window.visualViewport.addEventListener('resize',updateKbInset);
+            window.visualViewport.addEventListener('scroll',updateKbInset);
+          }
+          window.addEventListener('focusin',function(e){
+            var t=e&&e.target;
+            if(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.isContentEditable)){
+              setTimeout(function(){
+                updateKbInset();
+                try{t.scrollIntoView({behavior:'smooth',block:'nearest'});}catch(_){}
+              },180);
+            }
+          });
+          window.addEventListener('focusout',function(){setTimeout(updateKbInset,120);});
           function parseRgbLum(c){
             var m=c&&c.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?/);
             if(!m)return null;
@@ -1669,6 +1889,7 @@ internal fun buildSafeHtmlPreviewDocument(rawHtml: String): String {
           window.addEventListener('error',function(e){if(e&&e.message)showErr(e.message);});
           window.addEventListener('unhandledrejection',function(e){if(e&&e.reason){var m=String(e.reason);showErr(m);console.error(m);}});
           function checkBlank(){
+            updateKbInset();
             var b=document.body;
             if(!b){console.error('HTML document is missing a <body> section.');return;}
             var cs=window.getComputedStyle(b);
@@ -1715,7 +1936,7 @@ internal fun buildSafeHtmlPreviewDocument(rawHtml: String): String {
     if (isFullDoc) {
         val headStartInjections = buildString {
             if (!lower.contains("name=\"viewport\"") && !lower.contains("name='viewport'")) {
-                appendLine("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">")
+                appendLine("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content\">")
             }
             append(contrastSafetyCss)
         }.trim()
@@ -1763,7 +1984,7 @@ internal fun buildSafeHtmlPreviewDocument(rawHtml: String): String {
         <html>
         <head>
         <meta charset="utf-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
         $contrastSafetyCss
         $fallbackCss
         <style>
@@ -1808,6 +2029,7 @@ fun LiveHtmlPreviewSheet(
                 .fillMaxWidth()
                 .fillMaxHeight(0.88f)
                 .navigationBarsPadding()
+                .imePadding()
         ) {
             Row(
                 modifier = Modifier
@@ -1995,9 +2217,12 @@ fun LiveHtmlPreviewSheet(
                                         settings.javaScriptCanOpenWindowsAutomatically = false
                                         settings.mediaPlaybackRequiresUserGesture = true
                                         settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                                        overScrollMode = View.OVER_SCROLL_NEVER
+                                        isVerticalScrollBarEnabled = false
+                                        isHorizontalScrollBarEnabled = false
                                         settings.useWideViewPort = true
                                         settings.loadWithOverviewMode = false
-                                        settings.builtInZoomControls = true
+                                        settings.builtInZoomControls = false
                                         settings.displayZoomControls = false
 
                                         webChromeClient = object : WebChromeClient() {

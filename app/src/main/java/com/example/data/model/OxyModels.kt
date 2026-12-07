@@ -31,6 +31,49 @@ enum class OxyToolMode(val label: String, val badge: String) {
     }
 }
 
+enum class OxyResponseStyle(
+    val label: String,
+    val shortLabel: String,
+    val subtitle: String,
+    val promptDirective: String
+) {
+    NORMAL(
+        label = "Normal",
+        shortLabel = "Style",
+        subtitle = "Balanced analytical depth and natural clarity",
+        promptDirective = ""
+    ),
+    CONCISE(
+        label = "Concise",
+        shortLabel = "Concise",
+        subtitle = "Ultra-direct answers with crisp bullets and zero fluff",
+        promptDirective = "RESPONSE STYLE (CONCISE): Keep answers tight and high-signal. Lead immediately with the conclusion, use compact bullets or 1-3 short paragraphs, and omit filler or unnecessary elaboration unless code is requested."
+    ),
+    EXPLANATORY(
+        label = "Explanatory",
+        shortLabel = "Explanatory",
+        subtitle = "Step-by-step teaching with mental models and examples",
+        promptDirective = "RESPONSE STYLE (EXPLANATORY): Teach clearly from first principles. Break concepts into logical steps, include intuitive analogies or concrete examples, and highlight subtle pitfalls so the reader builds real understanding."
+    ),
+    FORMAL(
+        label = "Formal",
+        shortLabel = "Formal",
+        subtitle = "Structured executive tone with rigorous precision",
+        promptDirective = "RESPONSE STYLE (FORMAL): Write in polished, objective, executive prose with clear section headings, precise terminology, and explicit trade-off analysis."
+    ),
+    CODING(
+        label = "Code Pro",
+        shortLabel = "Code Pro",
+        subtitle = "Staff-engineer rigor, edge-case hardening & clean code",
+        promptDirective = "RESPONSE STYLE (CODE PRO): Think like a senior staff engineer. Prioritize clean architecture, explicit edge-case handling, performance, maintainability, and complete runnable code with concise technical notes."
+    );
+
+    companion object {
+        fun safeValueOf(raw: String?): OxyResponseStyle =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: NORMAL
+    }
+}
+
 enum class AccentColorKey(val label: String) {
     CYAN("White"),
     TEAL("Emerald"),
@@ -132,7 +175,7 @@ data class AgentTraceStep(
 ) {
     fun toMap(): Map<String, Any> = mapOf(
         "title" to title.take(120),
-        "detail" to detail.take(500),
+        "detail" to detail.take(4000),
         "status" to status.name,
         "durationMs" to durationMs
     )
@@ -370,7 +413,8 @@ data class OxySettings(
     val remoteServerName: String = "",
     val remoteModelName: String = "",
     val localDeviceId: String = "",
-    val geminiSideBrainEnabled: Boolean = true
+    val geminiSideBrainEnabled: Boolean = true,
+    val responseStyle: OxyResponseStyle = OxyResponseStyle.NORMAL
 ) {
     val isRemoteServerConfigured: Boolean
         get() = remoteApiEnabled && remoteApiBaseUrl.isNotBlank() && remoteApiKey.isNotBlank()

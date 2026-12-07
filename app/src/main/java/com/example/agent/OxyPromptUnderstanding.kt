@@ -790,7 +790,10 @@ object OxyPromptUnderstanding {
         val lower = expandShorthandForUnderstanding(normalized.lowercase(Locale.ROOT))
         val effectiveSearch = resolveEffectiveSearchQuery(normalized, recentHistory)
 
-        if (OxyDiffPatchEngine.isSimpleGreetingOrAck(lower)) {
+        val pendingCodeOffer = OxyGeminiSideBrain.hasPendingCodeOfferInHistory(recentHistory)
+        val isBuildAuth = OxyGeminiSideBrain.isBuildAuthorizationReply(normalized)
+
+        if (OxyDiffPatchEngine.isSimpleGreetingOrAck(lower) && !pendingCodeOffer && !isBuildAuth) {
             return PromptAnalysis(
                 intent = OxyTaskIntent.GREETING_OR_ACK,
                 normalizedPrompt = normalized,
@@ -809,6 +812,10 @@ object OxyPromptUnderstanding {
             (isEllipticalFollowUp(normalized) && effectiveSearch != normalized && isTrueLocalPlaceQuery(effectiveSearch))
 
         val scrubbedForCode = NON_CODE_WORDS.fold(lower) { acc, term -> acc.replace(term, " ") }
+        val isDeclineOrThanks = Regex(
+            """^(?:thanks|thank\s+you|thx|ty|bye|goodbye|no|nope|nah|no\s+thanks|cancel|stop|never\s*mind|nvm)[!.\s]*$""",
+            RegexOption.IGNORE_CASE
+        ).matches(normalized)
 
         val intent = when {
             usePatchMode -> OxyTaskIntent.PATCH_FIX
@@ -818,7 +825,8 @@ object OxyPromptUnderstanding {
             isSummarizationPrompt(lower) -> OxyTaskIntent.SUMMARIZATION
             isWritingOrGrammarPrompt(lower) -> OxyTaskIntent.WRITING_EDITING
             isDebuggingPrompt(lower) -> OxyTaskIntent.DEBUGGING
-            isCodingPrompt(scrubbedForCode) -> OxyTaskIntent.CODING
+            isCodingPrompt(scrubbedForCode) || isBuildAuth ||
+                (pendingCodeOffer && !isDeclineOrThanks && !OxyGeminiSideBrain.isIdentityQuestion(normalized)) -> OxyTaskIntent.CODING
             toolMode == OxyToolMode.DEEP_RESEARCH || toolMode == OxyToolMode.SEARCH ||
                 toolMode == OxyToolMode.GITHUB || toolMode == OxyToolMode.LINK -> OxyTaskIntent.RESEARCH
             isComparisonOrStrategyPrompt(lower) -> OxyTaskIntent.STRATEGY_COMPARISON
@@ -1093,7 +1101,7 @@ object OxyPromptUnderstanding {
         ) || (containsWord(lower, "error") && containsAnyWordOrPhrase(lower, CODE_TARGET_WORDS + listOf("app", "build", "line", "log")))
     }
 
-    private fun isCodingPrompt(scrubbedLower: String): Boolean {
+    internal fun isCodingPrompt(scrubbedLower: String): Boolean {
         if (containsAnyWordOrPhrase(scrubbedLower, CODE_TARGET_WORDS)) return true
         return containsAnyWordOrPhrase(
             scrubbedLower,

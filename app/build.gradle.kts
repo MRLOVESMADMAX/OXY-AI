@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.oxyagent.qrvxmk"
     minSdk = 24
     targetSdk = 36
-    versionCode = 67
-    versionName = "4.8.8"
+    versionCode = 68
+    versionName = "4.8.9"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

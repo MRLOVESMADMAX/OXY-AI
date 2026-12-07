@@ -163,6 +163,14 @@ object OxyCodeStudioEngine {
         val matches = blockRegex.findAll(markdown).toList()
         if (matches.size < 2) return markdown
 
+        val explicitFilePathRegex = Regex("""^[A-Za-z0-9._/\-]+\.(?:html?|css|m?js|jsx|ts|tsx)$""", RegexOption.IGNORE_CASE)
+        val labeledFileCount = matches.count { m ->
+            val header = m.groupValues[2].trim()
+            header.isNotEmpty() && explicitFilePathRegex.matches(header)
+        }
+        // Preserve multi-file project workspace replies (e.g. ```html index.html + ```css styles.css + ```js app.js)
+        if (labeledFileCount >= 2) return markdown
+
         var htmlMatch: MatchResult? = null
         val cssParts = mutableListOf<String>()
         val jsParts = mutableListOf<String>()
@@ -274,7 +282,7 @@ object OxyCodeStudioEngine {
         ) {
             html = html.replaceFirst(
                 Regex("<head([^>]*)>", RegexOption.IGNORE_CASE),
-                "<head$1>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">"
+                "<head$1>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content\">"
             )
         }
 

@@ -68,6 +68,7 @@ import com.example.data.model.MessageBranch
 import com.example.data.model.ModelDownloadProgress
 import com.example.data.model.OxyBuiltInDefaults
 import com.example.data.model.OxyOpenSourceModelSpec
+import com.example.data.model.OxyResponseStyle
 import com.example.data.model.OxySettings
 import com.example.data.model.OxyThemeMode
 import com.example.data.model.OxyTokenUsageStats
@@ -117,13 +118,16 @@ data class StreamingDraft(
     val turnId: String = "",
     val isBrowsingWeb: Boolean = false,
     val browsingStatus: String? = null,
-    val browsedPages: List<ResearchPageEntry> = emptyList()
+    val browsedPages: List<ResearchPageEntry> = emptyList(),
+    val thinkingText: String = "",
+    val thinkingElapsedMs: Long = 0L
 )
 
 data class ComposerState(
     val text: String = "",
     val selectedToolMode: OxyToolMode = OxyToolMode.AUTO,
     val deepThinkEnabled: Boolean = false,
+    val responseStyle: OxyResponseStyle = OxyResponseStyle.NORMAL,
     val attachedImageUri: Uri? = null,
     val attachedImageBitmap: Bitmap? = null,
     val attachedDocument: AttachedDocument? = null,
@@ -446,7 +450,12 @@ class OxyAgentViewModel(
         viewModelScope.launch {
             settingsRepository.ensureMaxContextLimitOnce()
             val saved = runCatching { settingsRepository.settingsFlow.first() }.getOrDefault(OxySettings())
-            _composerState.update { it.copy(deepThinkEnabled = saved.deepThinkEnabled) }
+            _composerState.update {
+                it.copy(
+                    deepThinkEnabled = saved.deepThinkEnabled,
+                    responseStyle = saved.responseStyle
+                )
+            }
             val fileName = saved.onDeviceModelPath.substringAfterLast('/')
             if (OxyOpenSourceModelSpec.isDeprecatedSmallModelFileName(fileName)) {
                 val fallback = localModelManager?.installedModels?.value
@@ -699,6 +708,13 @@ class OxyAgentViewModel(
         }
     }
 
+    fun selectResponseStyle(style: OxyResponseStyle) {
+        _composerState.update { it.copy(responseStyle = style) }
+        viewModelScope.launch {
+            settingsRepository.updateResponseStyle(style)
+        }
+    }
+
     fun attachImage(uri: Uri, bitmap: Bitmap) {
         _composerState.update {
             it.copy(
@@ -926,7 +942,7 @@ class OxyAgentViewModel(
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
   <title>${name.trim().ifBlank { "OXY App" }}</title>
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -934,41 +950,70 @@ class OxyAgentViewModel(
   <main class="card">
     <h1>${name.trim().ifBlank { "OXY App" }}</h1>
     <p id="status">Ready to build with OXY AI.</p>
-    <button id="actionBtn">Run Action</button>
+    <button id="actionBtn" type="button">Run Action</button>
   </main>
   <script src="app.js"></script>
 </body>
 </html>""",
-                    "styles.css" to """* { box-sizing: border-box; }
+                    "styles.css" to """:root {
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --kb-inset: var(--oxy-kb-inset, 0px);
+}
+*, *::before, *::after {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+html {
+  height: 100%;
+  -webkit-text-size-adjust: 100%;
+  overscroll-behavior-y: contain;
+}
 body {
   margin: 0;
-  min-height: 100vh;
+  min-height: 100dvh;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
   background: #0f172a;
   color: #f8fafc;
-  padding: 16px;
+  padding: 16px 16px calc(32px + var(--safe-bottom) + var(--kb-inset));
+  overscroll-behavior-y: contain;
+  touch-action: manipulation;
 }
 .card {
   width: 100%;
-  max-width: 380px;
+  max-width: 420px;
   background: #1e293b;
   border: 1px solid #334155;
-  border-radius: 18px;
+  border-radius: 20px;
   padding: 20px;
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.35);
+}
+button, input, textarea, select {
+  min-height: 48px;
+  min-width: 48px;
+  font-size: 16px;
+  touch-action: manipulation;
 }
 button {
   width: 100%;
-  padding: 14px;
+  padding: 14px 18px;
   border: none;
-  border-radius: 12px;
+  border-radius: 14px;
   background: #10a37f;
   color: #fff;
-  font-size: 1rem;
   font-weight: 600;
   cursor: pointer;
+  user-select: none;
+  transition: transform 0.12s ease, opacity 0.12s ease;
+}
+button:active {
+  transform: scale(0.97);
+  opacity: 0.9;
 }""",
                     "app.js" to """const statusEl = document.getElementById('status');
 const actionBtn = document.getElementById('actionBtn');
@@ -2847,11 +2892,12 @@ actionBtn.addEventListener('click', () => {
                 )
             } else {
                 val currentProject = _activeProject.value
-                val turnDiscipline = aiEngine.detectPromptDiscipline(finalPrompt, toolResult.effectiveMode)
+                val turnDiscipline = aiEngine.detectPromptDiscipline(finalPrompt, toolResult.effectiveMode, priorMessages)
                 val activeProjectContext = if (currentProject != null && OxyAiEngine.shouldAttachProjectContext(
                         userPrompt = finalPrompt,
                         discipline = turnDiscipline,
-                        hasFocusedProjectFile = _focusedProjectFilePath.value != null
+                        hasFocusedProjectFile = _focusedProjectFilePath.value != null,
+                        recentHistory = priorMessages
                     )
                 ) {
                     val maxProjectChars = ((currentSettings.contextLength * 1.4f).toInt()).coerceIn(2200, 32000)
@@ -2901,6 +2947,7 @@ actionBtn.addEventListener('click', () => {
                             deepThinkEnabled = deepThinkActive,
                             preferredWebUiThemeId = currentSettings.preferredWebUiThemeId,
                             preferUltraFastStreaming = !deepThinkActive,
+                            responseStyle = _composerState.value.responseStyle,
                             onStatsUpdate = { tps, elapsed ->
                                 if (!turnGuard.isCompleted()) {
                                     _streamingDraft.update { it?.copy(tokensPerSec = tps, elapsedMs = elapsed) }
@@ -2910,6 +2957,16 @@ actionBtn.addEventListener('click', () => {
                                         title = "OXY is generating…",
                                         detail = "$CLOUD_MODEL_DISPLAY_NAME • ${tps.toInt().coerceAtLeast(1)} tok/s • $sec"
                                     )
+                                }
+                            },
+                            onThinkingDelta = { thoughtText, thinkElapsed ->
+                                if (!turnGuard.isCompleted() && activeTurnGuard?.turnId == turnId) {
+                                    _streamingDraft.update {
+                                        it?.copy(
+                                            thinkingText = thoughtText,
+                                            thinkingElapsedMs = thinkElapsed
+                                        )
+                                    }
                                 }
                             },
                             onTokenDelta = { accumulated ->
@@ -2929,7 +2986,9 @@ actionBtn.addEventListener('click', () => {
                             wasTruncated = cloud.wasTruncated,
                             turnId = turnId,
                             inputTokens = cloud.inputTokens,
-                            outputTokens = cloud.outputTokens
+                            outputTokens = cloud.outputTokens,
+                            reasoningTrace = cloud.reasoningTrace,
+                            thinkingElapsedMs = cloud.thinkingElapsedMs
                         )
                     }.onFailure { err ->
                         if (err is CancellationException) throw err
@@ -3012,7 +3071,9 @@ actionBtn.addEventListener('click', () => {
 
             // Auto-save AI code edits directly into the active Project Folder (or auto-create a folder for new builds)
             val workspaceMgr = projectWorkspaceManager
-            val isCasualOrIdentityTurn = OxyDiffPatchEngine.isSimpleGreetingOrAck(finalPrompt) ||
+            val isCasualOrIdentityTurn = (OxyDiffPatchEngine.isSimpleGreetingOrAck(finalPrompt) &&
+                !com.example.agent.OxyGeminiSideBrain.hasPendingCodeOfferInHistory(priorMessages) &&
+                !com.example.agent.OxyGeminiSideBrain.isBuildAuthorizationReply(finalPrompt)) ||
                 com.example.agent.OxyGeminiSideBrain.isIdentityQuestion(finalPrompt)
             if (workspaceMgr != null && verifiedDirectReply == null && !isCasualOrIdentityTurn) {
                 val existingProject = _activeProject.value
@@ -3081,10 +3142,10 @@ actionBtn.addEventListener('click', () => {
                 if (outcome.reasoningTrace.isNotBlank()) {
                     liveSteps.add(
                         AgentTraceStep(
-                            title = "Reasoning Chain",
+                            title = "Extended Thinking",
                             detail = outcome.reasoningTrace,
                             status = TraceStepStatus.DONE,
-                            durationMs = 0L
+                            durationMs = outcome.thinkingElapsedMs
                         )
                     )
                 }

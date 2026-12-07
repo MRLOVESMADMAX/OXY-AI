@@ -539,8 +539,13 @@ fun ArtifactsCanvasSheet(
                                         settings.setSupportMultipleWindows(false)
                                         settings.javaScriptCanOpenWindowsAutomatically = false
                                         settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                                        overScrollMode = View.OVER_SCROLL_NEVER
+                                        isVerticalScrollBarEnabled = false
+                                        isHorizontalScrollBarEnabled = false
                                         settings.useWideViewPort = true
-                                        settings.loadWithOverviewMode = true
+                                        settings.loadWithOverviewMode = false
+                                        settings.builtInZoomControls = false
+                                        settings.displayZoomControls = false
                                         webChromeClient = WebChromeClient()
                                         webViewClient = object : WebViewClient() {
                                             override fun shouldOverrideUrlLoading(

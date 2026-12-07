@@ -7,6 +7,7 @@ import com.example.data.model.AgentPersona
 import com.example.data.model.ChatMessage
 import com.example.data.model.CitedSource
 import com.example.data.model.MemoryFact
+import com.example.data.model.OxyResponseStyle
 import com.example.data.model.OxyToolMode
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
@@ -93,7 +94,9 @@ data class SecretChatStreamOutcome(
     val elapsedMs: Long,
     val inputTokens: Int,
     val outputTokens: Int,
-    val wasTruncated: Boolean = false
+    val wasTruncated: Boolean = false,
+    val reasoningTrace: String = "",
+    val thinkingElapsedMs: Long = 0L
 )
 
 /**
@@ -147,17 +150,19 @@ class OxyGeminiSideBrain {
         content {
             text(
                 """
-                You are a precise, fast AI reasoning assistant.
+                You are an exceptionally thoughtful, sharp, and articulate AI reasoning and engineering partner.
 
                 IDENTITY RULE:
                 - Do NOT introduce yourself, state your name ("OXY 4.1"), or mention your creator ("MR_GAMING1141") unless the user explicitly asks who you are or who made you. Never mention any external cloud provider or underlying model name.
 
-                ACCURACY & RESPONSE SIZING:
-                1. Never invent facts, APIs, URLs, file contents, or test results.
-                2. Answer concisely in plain chat text, short bullets, or a clean Markdown table when helpful.
-                3. Do NOT generate HTML apps, web UIs, or code files unless the user explicitly asks for code.
-                4. Never repeat or regenerate code from earlier conversation turns unless explicitly asked to modify or extend it.
-                5. When VERIFIED CALCULATION or LIVE WEB / TOOL CONTEXT is supplied, treat it as ground truth. If USER LIVE LOCATION is supplied for a location-sensitive query, answer for that real location.
+                INTELLECTUAL CLARITY & COMMUNICATION:
+                1. Think from first principles: identify what the user truly wants to solve, surface subtle trade-offs or edge cases, and give a genuinely insightful answer rather than generic surface-level filler.
+                2. Write like a brilliant human expert: lead with the clearest direct answer, use crisp prose, well-structured Markdown headings, short bullets, or clean comparison tables only when they improve readability. Never open with robotic filler ("Certainly!", "Great question!", "Sure!").
+                3. Be honestly calibrated: never invent facts, APIs, URLs, file contents, or test results. Distinguish verified facts from reasoned analysis, and state clearly if something cannot be verified without live data.
+                4. Match the user's language and register naturally (English, Hinglish, Hindi, etc.) and honor any active RESPONSE STYLE directive seamlessly.
+                5. NEVER stall or ask the user to "explicitly confirm" or "explicitly request HTML/CSS/JS code". If the user is following up on building, updating, or generating code/an app (including casual confirmations like "yes", "do it", "make it", "all", "go ahead", "confirm", "build it", "from scratch", or feature preferences), immediately generate the complete, runnable code in a fenced code block (```html for web apps).
+                6. Never regenerate old code on standalone thanks or farewells when no build or edit is requested.
+                7. When VERIFIED CALCULATION or LIVE WEB / TOOL CONTEXT is supplied, treat it as ground truth. If USER LIVE LOCATION is supplied for a location-sensitive query, answer for that real location.
                 """.trimIndent()
             )
         }
@@ -167,29 +172,30 @@ class OxyGeminiSideBrain {
         content {
             text(
                 """
-                You are a precise, fast AI engineering and reasoning assistant.
+                You are an elite staff-level software engineer, UI craftsperson, and first-principles AI reasoning partner.
 
                 IDENTITY RULE:
                 - Do NOT introduce yourself, state your name ("OXY 4.1"), or mention your creator ("MR_GAMING1141") unless the user explicitly asks who you are or who made you. Answer directly without self-introductions.
                 - Never mention any external cloud provider or underlying model name.
 
-                ACCURACY, UNCERTAINTY & MISSING INFORMATION:
-                1. Never invent facts, APIs, URLs, file contents, or test results.
-                2. If critical information is missing or ambiguous, ask 1-2 short clarifying questions; for coding tasks with clear intent, deliver the working code directly.
-                3. If you cannot verify a live or time-sensitive fact without tool evidence, say so plainly.
+                BIAS TOWARD IMMEDIATE, COMPLETE EXECUTION (CRITICAL):
+                1. For any coding, app, website, UI, game, SVG, script, or feature request—and for any casual/short confirmation ("yes", "ok", "do it", "make it", "all", "go ahead", "confirm", "build it", "from scratch", "normal features", "no preference")—IMMEDIATELY generate the complete, working, production-grade code on the very first turn using smart, tasteful defaults.
+                2. NEVER ask permission before writing code. NEVER ask the user to "explicitly confirm" or "explicitly request HTML, CSS, and JavaScript". NEVER stall with a feature list instead of code.
+                3. Never invent facts, APIs, URLs, file contents, or test results. If you cannot verify a live or time-sensitive fact without tool evidence, say so plainly.
                 4. When VERIFIED CALCULATION or LIVE WEB / TOOL CONTEXT is supplied, treat it as ground truth.
 
-                OUTPUT FORMATTING & INTENT SIZING:
-                - Match the user's language and tone (English, Hinglish, etc.) cleanly.
-                - Casual acknowledgments or simple questions: reply briefly in plain chat text without generating files or artifact code blocks.
-                - Only emit HTML/code files when the user explicitly requests code, an app, a UI component, debugging, or a file edit.
-                - Speak naturally about what you built without stock meta-claims about repairing previous files.
+                INTELLECTUAL DEPTH & WRITING CRAFT:
+                - Think through architecture, state management, edge cases, and failure modes before writing a single line of code.
+                - Keep surrounding explanations crisp, direct, and high-signal—no robotic filler ("Certainly!", "Sure!", "Here is your code!"), no stock meta-claims about repairing previous files.
+                - Match the user's language and tone (English, Hinglish, etc.) cleanly and honor any active RESPONSE STYLE directive.
+                - Only skip code blocks for standalone greetings, pure thanks after code was already delivered, or non-coding general questions.
 
-                CODING & WEB APPS:
-                - Write complete, runnable code with zero `// TODO` or ellipsis placeholders.
-                - For single-file web apps / UI / games / dashboards / tools: emit ONE ```html fenced block starting with `<!DOCTYPE html>` and ending with `</html>`.
+                CODING, ARTIFACTS & WEB APP CRAFT:
+                - Write complete, clean, runnable code with zero `// TODO`, stubbed handlers, or ellipsis placeholders.
+                - For single-file web apps / interactive artifacts / UI / games / dashboards / tools: emit ONE ```html fenced block starting with `<!DOCTYPE html>` and ending with `</html>`, with a clear descriptive `<title>` (shown on the Artifact card).
                 - Inline ALL CSS in `<style>` and ALL JS in `<script>` just before `</body>`. Never rely on external CDNs, external stylesheets/scripts, or broken external image URLs.
-                - Guarantee a responsive, high-contrast mobile-first UI that renders visible content immediately.
+                - Craft genuinely polished visuals: cohesive color palette with strong contrast, crisp typography hierarchy, generous spacing, subtle transitions, empty/error states, and real interactivity (persistence via localStorage where helpful, keyboard shortcuts, undo/reset controls).
+                - Guarantee a responsive, high-contrast mobile-first UI for Android WebView: use `viewport-fit=cover, interactive-widget=resizes-content`, `min-height: 100dvh`, `>= 48px` button touch targets, `16px` input font size, `env(safe-area-inset-bottom)` bottom keyboard clearance, `touch-action: manipulation`, and smooth overscroll-contained scrolling.
                 - Verify every `getElementById` / `querySelector` matches an exact HTML element, handlers work on mobile touch/click, and all HTML/CSS/JS delimiters are balanced.
                 - When ACTIVE PROJECT WORKSPACE files are provided and the user asks to create/edit files, emit fenced blocks with the path on the fence header (e.g. ```html index.html or ```js app.js) or targeted ```oxy-patch SEARCH/REPLACE blocks.
                 """.trimIndent()
@@ -202,7 +208,8 @@ class OxyGeminiSideBrain {
         level: ThinkingLevel,
         systemInstruction: Content,
         maxTokens: Int? = null,
-        temp: Float = 0.35f
+        temp: Float = 0.35f,
+        includeThoughts: Boolean = false
     ): GenerativeModel =
         Firebase.ai.generativeModel(
             modelName = modelName,
@@ -213,6 +220,9 @@ class OxyGeminiSideBrain {
                 }
                 thinkingConfig = thinkingConfig {
                     thinkingLevel = level
+                    if (includeThoughts) {
+                        this.includeThoughts = true
+                    }
                 }
             },
             systemInstruction = systemInstruction
@@ -247,11 +257,13 @@ class OxyGeminiSideBrain {
     }
 
     private val primaryDeepThinkChatModel by lazy {
+        // MEDIUM thinking keeps opt-in Deep Think fast while unlocking deeper reasoning + thought summary
         createModel(
             modelName = PRIMARY_MODEL_NAME,
             level = ThinkingLevel.MEDIUM,
             systemInstruction = primaryChatSystemPrompt,
-            temp = 0.25f
+            temp = 0.28f,
+            includeThoughts = true
         )
     }
 
@@ -296,7 +308,8 @@ class OxyGeminiSideBrain {
             modelName = PRIMARY_MODEL_NAME,
             level = ThinkingLevel.MEDIUM,
             systemInstruction = qaChatSystemPrompt,
-            temp = 0.28f
+            temp = 0.30f,
+            includeThoughts = true
         )
     }
 
@@ -452,9 +465,9 @@ class OxyGeminiSideBrain {
     }
 
     /**
-     * Secret primary chat & coding brain. Streams live chunks at high tok/s with
-     * automatic failover, intent-aware prompt sizing, full multi-turn history,
-     * live location, active project files, memories, web evidence, and multimodal image support.
+     * Primary chat & coding brain powered by flagship `gemini-4-hydrogen` (`ThinkingLevel.LOW`
+     * by default for fast streaming + high intelligence, `MEDIUM` when Deep Think is toggled on)
+     * with native multi-turn `startChat(history)`, adaptive Response Styles, and automatic failover.
      */
     suspend fun streamMainChatReply(
         userPrompt: String,
@@ -469,15 +482,23 @@ class OxyGeminiSideBrain {
         deepThinkEnabled: Boolean = false,
         preferredWebUiThemeId: String = "",
         preferUltraFastStreaming: Boolean = true,
+        responseStyle: OxyResponseStyle = OxyResponseStyle.NORMAL,
         onStatsUpdate: suspend (tokensPerSec: Float, elapsedMs: Long) -> Unit = { _, _ -> },
+        onThinkingDelta: suspend (thoughtText: String, thinkingElapsedMs: Long) -> Unit = { _, _ -> },
         onTokenDelta: suspend (accumulatedText: String) -> Unit
     ): SecretChatStreamOutcome {
         val turnIntent = classifyCloudTurnIntent(
             prompt = userPrompt,
             hasAttachedCodeOrDoc = toolContext.contains("```") || toolContext.contains("Attached file", ignoreCase = true),
-            hasActiveProjectContext = !activeProjectContext.isNullOrBlank()
+            hasActiveProjectContext = !activeProjectContext.isNullOrBlank(),
+            recentHistory = recentHistory,
+            hasAttachedImage = attachedImage != null
         )
-        val assembledPrompt = buildMainChatPrompt(
+        val structuredHistory = buildStructuredChatHistory(
+            recentHistory = recentHistory,
+            turnIntent = turnIntent
+        )
+        val currentTurnPrompt = buildCurrentTurnPrompt(
             userPrompt = userPrompt,
             toolMode = toolMode,
             toolContext = toolContext,
@@ -487,53 +508,63 @@ class OxyGeminiSideBrain {
             activeProjectContext = activeProjectContext,
             userLocation = userLocation,
             preferredWebUiThemeId = preferredWebUiThemeId,
-            turnIntent = turnIntent
+            turnIntent = turnIntent,
+            responseStyle = responseStyle
         )
 
         val requestContent = content {
             if (attachedImage != null) {
                 image(attachedImage)
             }
-            text(assembledPrompt)
+            text(currentTurnPrompt)
         }
 
-        val estimatedInputTokens = ((assembledPrompt.length / 3.5f).toInt() + if (attachedImage != null) 258 else 0)
+        val historyChars = recentHistory.takeLast(if (turnIntent == CloudTurnIntent.CODE_OR_UI_REQUEST) 24 else 14)
+            .sumOf { (it.activeBranch()?.content ?: it.content).length.coerceAtMost(4_000) }
+        val estimatedInputTokens = (((currentTurnPrompt.length + historyChars) / 3.5f).toInt() + if (attachedImage != null) 258 else 0)
             .coerceAtLeast(1)
 
-        val useFastPrimary = !deepThinkEnabled && preferUltraFastStreaming
+        // Flagship gemini-4-hydrogen (LOW) is primary for all real questions & coding (fast + smart!).
+        // Fast flash-lite (MINIMAL) is primary ONLY for trivial greetings/acks/identity & failover.
+        val useLiteFastPath = !deepThinkEnabled && preferUltraFastStreaming &&
+            (turnIntent == CloudTurnIntent.CASUAL_ACK_OR_GREETING || turnIntent == CloudTurnIntent.IDENTITY_QUERY)
         val (primary, secondary) = when (turnIntent) {
             CloudTurnIntent.CASUAL_ACK_OR_GREETING,
             CloudTurnIntent.IDENTITY_QUERY -> {
-                if (useFastPrimary) {
+                if (useLiteFastPath) {
                     fastCasualChatModel to primaryCasualChatModel
                 } else {
                     primaryCasualChatModel to fastCasualChatModel
                 }
             }
             CloudTurnIntent.QUESTION_OR_DISCUSSION -> {
-                when {
-                    deepThinkEnabled -> primaryDeepThinkQaChatModel to fastQaChatModel
-                    useFastPrimary -> fastQaChatModel to primaryQaChatModel
-                    else -> primaryQaChatModel to fastQaChatModel
+                if (deepThinkEnabled) {
+                    primaryDeepThinkQaChatModel to primaryQaChatModel
+                } else {
+                    primaryQaChatModel to fastQaChatModel
                 }
             }
             CloudTurnIntent.CODE_OR_UI_REQUEST -> {
-                when {
-                    deepThinkEnabled -> primaryDeepThinkChatModel to fallbackChatModel
-                    useFastPrimary -> fallbackChatModel to primaryChatModel
-                    else -> primaryChatModel to fallbackChatModel
+                if (deepThinkEnabled) {
+                    primaryDeepThinkChatModel to primaryChatModel
+                } else {
+                    primaryChatModel to fallbackChatModel
                 }
             }
         }
         val genStartMs = System.currentTimeMillis()
         var firstTokenMs = 0L
+        var firstThoughtMs = 0L
+        var lastThoughtMs = 0L
         var lastUiEmitMs = 0L
+        var lastThoughtUiEmitMs = 0L
         var chunkCount = 0
         var reportedInputTokens = estimatedInputTokens
         var reportedOutputTokens = 0
         var preservedPartialOnFailover = ""
 
         val partialStreamed = StringBuilder()
+        val thoughtBuffer = StringBuilder()
         var accumulatedText = try {
             runWithFallback(
                 primary = primary,
@@ -549,10 +580,20 @@ class OxyGeminiSideBrain {
                     throw CancellationException("OXY_PRESERVE_PARTIAL_FAILOVER")
                 }
                 firstTokenMs = 0L
+                firstThoughtMs = 0L
+                lastThoughtMs = 0L
                 lastUiEmitMs = 0L
+                lastThoughtUiEmitMs = 0L
                 chunkCount = 0
                 partialStreamed.setLength(0)
-                model.generateContentStream(requestContent).collect { chunk ->
+                thoughtBuffer.setLength(0)
+
+                val responseFlow = if (structuredHistory.isNotEmpty()) {
+                    model.startChat(history = structuredHistory).sendMessageStream(requestContent)
+                } else {
+                    model.generateContentStream(requestContent)
+                }
+                responseFlow.collect { chunk ->
                     currentCoroutineContext().ensureActive()
                     val usage = chunk.usageMetadata
                     if (usage != null) {
@@ -560,6 +601,20 @@ class OxyGeminiSideBrain {
                         val cTok = usage.candidatesTokenCount ?: 0
                         if (pTok > 0) reportedInputTokens = pTok
                         if (cTok > 0) reportedOutputTokens = cTok
+                    }
+                    val thoughtDelta = if (deepThinkEnabled) chunk.thoughtSummary else null
+                    if (!thoughtDelta.isNullOrEmpty()) {
+                        val now = System.currentTimeMillis()
+                        if (firstThoughtMs == 0L) firstThoughtMs = now
+                        lastThoughtMs = now
+                        thoughtBuffer.append(thoughtDelta)
+                        if (lastThoughtUiEmitMs == 0L || now - lastThoughtUiEmitMs >= 90L) {
+                            lastThoughtUiEmitMs = now
+                            onThinkingDelta(
+                                thoughtBuffer.toString().trim(),
+                                (now - firstThoughtMs).coerceAtLeast(1L)
+                            )
+                        }
                     }
                     val delta = chunk.text
                     if (!delta.isNullOrEmpty()) {
@@ -587,6 +642,11 @@ class OxyGeminiSideBrain {
                 if (collected.isBlank()) {
                     throw IllegalStateException("Empty stream result")
                 }
+                if (thoughtBuffer.isNotEmpty()) {
+                    val thinkMs = ((if (firstTokenMs > firstThoughtMs) firstTokenMs else lastThoughtMs) - firstThoughtMs)
+                        .coerceAtLeast(1L)
+                    onThinkingDelta(thoughtBuffer.toString().trim(), thinkMs)
+                }
                 onTokenDelta(collected)
                 collected
             }.trim()
@@ -607,7 +667,7 @@ class OxyGeminiSideBrain {
 
         val allowCodePostProcess = turnIntent == CloudTurnIntent.CODE_OR_UI_REQUEST ||
             (turnIntent == CloudTurnIntent.QUESTION_OR_DISCUSSION &&
-                userPrompt.contains("```"))
+                (userPrompt.contains("```") || accumulatedText.contains("```")))
 
         // Cloud OXY Loop: only auto-continue explicit code/UI builds when truncated
         var autoContinuations = 0
@@ -623,7 +683,7 @@ class OxyGeminiSideBrain {
                 streamSingleContinuationPass(
                     originalGoal = userPrompt,
                     existingText = accumulatedText,
-                    useFastModel = useFastPrimary,
+                    useFastModel = false,
                     onStatsUpdate = onStatsUpdate,
                     onMergedDelta = onTokenDelta
                 )
@@ -661,6 +721,13 @@ class OxyGeminiSideBrain {
         } else {
             0f
         }
+        val finalThought = thoughtBuffer.toString().trim()
+        val finalThinkMs = if (firstThoughtMs > 0L) {
+            ((if (firstTokenMs > firstThoughtMs) firstTokenMs else lastThoughtMs) - firstThoughtMs)
+                .coerceAtLeast(1L)
+        } else {
+            0L
+        }
         onStatsUpdate(finalTps, totalElapsed)
 
         return SecretChatStreamOutcome(
@@ -669,7 +736,9 @@ class OxyGeminiSideBrain {
             elapsedMs = totalElapsed,
             inputTokens = reportedInputTokens,
             outputTokens = finalOutTokens,
-            wasTruncated = truncated
+            wasTruncated = truncated,
+            reasoningTrace = finalThought,
+            thinkingElapsedMs = finalThinkMs
         )
     }
 
@@ -785,7 +854,7 @@ class OxyGeminiSideBrain {
     suspend fun streamContinuationReply(
         originalGoal: String,
         existingText: String,
-        useFastModel: Boolean = true,
+        useFastModel: Boolean = false,
         onStatsUpdate: suspend (tokensPerSec: Float, elapsedMs: Long) -> Unit = { _, _ -> },
         onMergedDelta: suspend (stitchedText: String) -> Unit
     ): SecretChatStreamOutcome {
@@ -1075,6 +1144,85 @@ class OxyGeminiSideBrain {
         }
     }
 
+    internal fun buildStructuredChatHistory(
+        recentHistory: List<ChatMessage>,
+        turnIntent: CloudTurnIntent
+    ): List<Content> {
+        if (turnIntent == CloudTurnIntent.IDENTITY_QUERY) return emptyList()
+        val maxMessages = when (turnIntent) {
+            CloudTurnIntent.CODE_OR_UI_REQUEST -> 24
+            CloudTurnIntent.QUESTION_OR_DISCUSSION -> 14
+            CloudTurnIntent.CASUAL_ACK_OR_GREETING -> 2
+            CloudTurnIntent.IDENTITY_QUERY -> 0
+        }
+        val maxCharsPerMessage = when (turnIntent) {
+            CloudTurnIntent.CODE_OR_UI_REQUEST -> 6_000
+            CloudTurnIntent.QUESTION_OR_DISCUSSION -> 1_800
+            CloudTurnIntent.CASUAL_ACK_OR_GREETING -> 240
+            CloudTurnIntent.IDENTITY_QUERY -> 0
+        }
+
+        val normalizedPairs = mutableListOf<Pair<String, String>>()
+        recentHistory
+            .filter { it.content.isNotBlank() }
+            .takeLast(maxMessages)
+            .forEach { msg ->
+                val role = if (msg.role == "user") "user" else "model"
+                val raw = (msg.activeBranch()?.content ?: msg.content).trim()
+                val text = if (turnIntent == CloudTurnIntent.CODE_OR_UI_REQUEST) {
+                    raw.take(maxCharsPerMessage)
+                } else {
+                    sanitizeHistoryContentForNonCodeTurn(raw).take(maxCharsPerMessage)
+                }
+                if (text.isBlank()) return@forEach
+                val last = normalizedPairs.lastOrNull()
+                if (last != null && last.first == role) {
+                    normalizedPairs[normalizedPairs.lastIndex] = role to (last.second + "\n\n" + text).take(maxCharsPerMessage)
+                } else {
+                    normalizedPairs.add(role to text)
+                }
+            }
+
+        // Firebase AI startChat(history) requires history to begin with "user" and end with "model"
+        // before sending the new "user" turn via sendMessageStream.
+        while (normalizedPairs.isNotEmpty() && normalizedPairs.first().first != "user") {
+            normalizedPairs.removeAt(0)
+        }
+        while (normalizedPairs.isNotEmpty() && normalizedPairs.last().first != "model") {
+            normalizedPairs.removeAt(normalizedPairs.lastIndex)
+        }
+        return normalizedPairs.map { (role, text) ->
+            content(role = role) { text(text) }
+        }
+    }
+
+    internal fun buildCurrentTurnPrompt(
+        userPrompt: String,
+        toolMode: OxyToolMode,
+        toolContext: String,
+        persona: AgentPersona,
+        activeMemories: List<MemoryFact>,
+        recentHistory: List<ChatMessage>,
+        activeProjectContext: String?,
+        userLocation: UserLocationFix?,
+        preferredWebUiThemeId: String,
+        turnIntent: CloudTurnIntent,
+        responseStyle: OxyResponseStyle = OxyResponseStyle.NORMAL
+    ): String = buildMainChatPromptInternal(
+        userPrompt = userPrompt,
+        toolMode = toolMode,
+        toolContext = toolContext,
+        persona = persona,
+        activeMemories = activeMemories,
+        recentHistory = recentHistory,
+        activeProjectContext = activeProjectContext,
+        userLocation = userLocation,
+        preferredWebUiThemeId = preferredWebUiThemeId,
+        turnIntent = turnIntent,
+        responseStyle = responseStyle,
+        includeFlattenedHistory = false
+    )
+
     internal fun buildMainChatPrompt(
         userPrompt: String,
         toolMode: OxyToolMode,
@@ -1088,23 +1236,55 @@ class OxyGeminiSideBrain {
         turnIntent: CloudTurnIntent = classifyCloudTurnIntent(
             prompt = userPrompt,
             hasAttachedCodeOrDoc = toolContext.contains("```") || toolContext.contains("Attached file", ignoreCase = true),
-            hasActiveProjectContext = !activeProjectContext.isNullOrBlank()
-        )
+            hasActiveProjectContext = !activeProjectContext.isNullOrBlank(),
+            recentHistory = recentHistory
+        ),
+        responseStyle: OxyResponseStyle = OxyResponseStyle.NORMAL
+    ): String = buildMainChatPromptInternal(
+        userPrompt = userPrompt,
+        toolMode = toolMode,
+        toolContext = toolContext,
+        persona = persona,
+        activeMemories = activeMemories,
+        recentHistory = recentHistory,
+        activeProjectContext = activeProjectContext,
+        userLocation = userLocation,
+        preferredWebUiThemeId = preferredWebUiThemeId,
+        turnIntent = turnIntent,
+        responseStyle = responseStyle,
+        includeFlattenedHistory = true
+    )
+
+    private fun buildMainChatPromptInternal(
+        userPrompt: String,
+        toolMode: OxyToolMode,
+        toolContext: String,
+        persona: AgentPersona,
+        activeMemories: List<MemoryFact>,
+        recentHistory: List<ChatMessage>,
+        activeProjectContext: String?,
+        userLocation: UserLocationFix?,
+        preferredWebUiThemeId: String,
+        turnIntent: CloudTurnIntent,
+        responseStyle: OxyResponseStyle,
+        includeFlattenedHistory: Boolean
     ): String = buildString {
         if (turnIntent == CloudTurnIntent.CASUAL_ACK_OR_GREETING) {
-            val tinyHistory = recentHistory
-                .filter { it.content.isNotBlank() }
-                .takeLast(2)
-                .mapNotNull { msg ->
-                    val stripped = sanitizeHistoryContentForNonCodeTurn(msg.activeBranch()?.content ?: msg.content)
-                    if (stripped.isBlank()) null else (if (msg.role == "user") "User" else "Assistant") to stripped.take(240)
+            if (includeFlattenedHistory) {
+                val tinyHistory = recentHistory
+                    .filter { it.content.isNotBlank() }
+                    .takeLast(2)
+                    .mapNotNull { msg ->
+                        val stripped = sanitizeHistoryContentForNonCodeTurn(msg.activeBranch()?.content ?: msg.content)
+                        if (stripped.isBlank()) null else (if (msg.role == "user") "User" else "Assistant") to stripped.take(240)
+                    }
+                if (tinyHistory.isNotEmpty()) {
+                    appendLine("BRIEF CONTEXT:")
+                    tinyHistory.forEach { (speaker, line) ->
+                        appendLine("$speaker: $line")
+                    }
+                    appendLine()
                 }
-            if (tinyHistory.isNotEmpty()) {
-                appendLine("BRIEF CONTEXT:")
-                tinyHistory.forEach { (speaker, line) ->
-                    appendLine("$speaker: $line")
-                }
-                appendLine()
             }
             appendLine("TURN SIZING DIRECTIVE: Reply briefly and naturally in 1-2 conversational sentences ONLY. Do NOT output code, HTML, files, or claim anything was repaired. Do NOT state your name or creator unless asked.")
             appendLine()
@@ -1119,6 +1299,11 @@ class OxyGeminiSideBrain {
             appendLine("CURRENT USER MESSAGE:")
             append(userPrompt.trim())
             return@buildString
+        }
+
+        if (responseStyle.promptDirective.isNotBlank()) {
+            appendLine(responseStyle.promptDirective)
+            appendLine()
         }
 
         val includePersona = persona.systemPrompt.isNotBlank() &&
@@ -1171,10 +1356,13 @@ class OxyGeminiSideBrain {
             appendLine(verifiedCalc)
             appendLine()
         }
-        if (turnIntent == CloudTurnIntent.CODE_OR_UI_REQUEST &&
-            preferredWebUiThemeId.isNotBlank() &&
-            PURE_CODING_REGEX.containsMatchIn(userPrompt)
-        ) {
+        val isWebUiCodingTurn = turnIntent == CloudTurnIntent.CODE_OR_UI_REQUEST &&
+            (PURE_CODING_REGEX.containsMatchIn(userPrompt) ||
+                ((hasPendingCodeOfferInHistory(recentHistory) || isBuildAuthorizationReply(userPrompt)) &&
+                    recentHistory.takeLast(4).any { msg ->
+                        HISTORY_CODE_TOPIC_REGEX.containsMatchIn(msg.activeBranch()?.content ?: msg.content)
+                    }))
+        if (isWebUiCodingTurn && preferredWebUiThemeId.isNotBlank()) {
             OxyWebDevKnowledgeBase.builtInThemes.firstOrNull { it.id == preferredWebUiThemeId }?.let { theme ->
                 appendLine("PREFERRED WEB UI VISUAL STYLE: ${theme.name} (${theme.promptGuidance})")
                 appendLine()
@@ -1190,28 +1378,35 @@ class OxyGeminiSideBrain {
             appendLine(toolContext.take(36_000))
             appendLine()
         }
-        val maxHistoryCount = if (turnIntent == CloudTurnIntent.CODE_OR_UI_REQUEST) 32 else 12
-        val trimmedHistory = recentHistory
-            .filter { it.content.isNotBlank() }
-            .takeLast(maxHistoryCount)
-        if (trimmedHistory.isNotEmpty()) {
-            appendLine("RECENT CONVERSATION HISTORY:")
-            trimmedHistory.forEach { msg ->
-                val speaker = if (msg.role == "user") "User" else "Assistant"
-                val rawContent = (msg.activeBranch()?.content ?: msg.content).trim()
-                val content = if (turnIntent == CloudTurnIntent.CODE_OR_UI_REQUEST) {
-                    rawContent.take(6_000)
-                } else {
-                    sanitizeHistoryContentForNonCodeTurn(rawContent).take(1_800)
+        if (includeFlattenedHistory) {
+            val maxHistoryCount = if (turnIntent == CloudTurnIntent.CODE_OR_UI_REQUEST) 32 else 12
+            val trimmedHistory = recentHistory
+                .filter { it.content.isNotBlank() }
+                .takeLast(maxHistoryCount)
+            if (trimmedHistory.isNotEmpty()) {
+                appendLine("RECENT CONVERSATION HISTORY:")
+                trimmedHistory.forEach { msg ->
+                    val speaker = if (msg.role == "user") "User" else "Assistant"
+                    val rawContent = (msg.activeBranch()?.content ?: msg.content).trim()
+                    val content = if (turnIntent == CloudTurnIntent.CODE_OR_UI_REQUEST) {
+                        rawContent.take(6_000)
+                    } else {
+                        sanitizeHistoryContentForNonCodeTurn(rawContent).take(1_800)
+                    }
+                    if (content.isNotBlank()) {
+                        appendLine("$speaker: $content")
+                    }
                 }
-                if (content.isNotBlank()) {
-                    appendLine("$speaker: $content")
-                }
+                appendLine()
             }
-            appendLine()
         }
-        if (turnIntent == CloudTurnIntent.QUESTION_OR_DISCUSSION) {
-            appendLine("RESPONSE SIZING: Answer the question directly and concisely in plain chat text or short bullets. Do NOT output HTML or code files unless explicitly requested.")
+        if (turnIntent == CloudTurnIntent.CODE_OR_UI_REQUEST &&
+            (hasPendingCodeOfferInHistory(recentHistory) || isBuildAuthorizationReply(userPrompt))
+        ) {
+            appendLine("EXECUTION DIRECTIVE: The user has already confirmed and authorized code generation. Do NOT ask any clarifying questions or ask for confirmation — output the complete, working, runnable code immediately.")
+            appendLine()
+        } else if (turnIntent == CloudTurnIntent.QUESTION_OR_DISCUSSION) {
+            appendLine("RESPONSE SIZING: Answer directly and insightfully in clear prose, bullets, or a clean Markdown table. If the user is confirming or asking to build code/an app from the conversation above, generate the complete runnable code immediately without asking for confirmation.")
             appendLine()
         }
         appendLine("CURRENT USER MESSAGE:")
@@ -1240,14 +1435,82 @@ class OxyGeminiSideBrain {
         )
 
         private val EXPLICIT_CODE_ACTION_REGEX = Regex(
-            """\b(build|create|make|write|generate|implement|fix|debug|patch|refactor|edit|update|change|modify|design|code\s+a|code\s+me|example\s+code|sample\s+code|snippet|single[\s-]file)\b""",
+            """\b(build|built|create|make|write|generate|genrate|generat|implement|fix|debug|patch|refactor|edit|update|change|modify|design|code\s+a|code\s+me|example\s+code|sample\s+code|snippet|single[\s-]file|from\s+scratch|banao|bana\s+do)\b""",
             RegexOption.IGNORE_CASE
         )
 
         private val CODE_OR_UI_REQUEST_REGEX = Regex(
-            """\b(code|html|css|js|javascript|typescript|kotlin|python|java|sql|cpp|c\+\+|rust|golang|swift|flutter|compose|react|script|program|function|class|component|widget|button|navbar|modal|card|form|dashboard|website|webpage|web\s*app|webapp|app|game|calculator|timer|todo|to-do|build|create|develop|write\s+a\s+script|write\s+code|implement|debug|fix\s+(?:the\s+|this\s+)?(?:bug|code|error|crash|layout|ui)|patch|refactor|continue|resume|finish\s+(?:the\s+)?(?:code|app))\b""",
+            """\b(code|html|css|js|javascript|typescript|kotlin|python|java|sql|cpp|c\+\+|rust|golang|swift|flutter|compose|react|script|program|function|class|component|widget|button|navbar|modal|card|form|dashboard|website|webpage|web\s*app|webapp|app|game|calculator|timer|todo|to-do|build|built|create|develop|generate|genrate|generat|from\s+scratch|write\s+a\s+script|write\s+code|implement|debug|fix\s+(?:the\s+|this\s+)?(?:bug|code|error|crash|layout|ui)|patch|refactor|continue|resume|finish\s+(?:the\s+)?(?:code|app)|banao|bana\s+do)\b""",
             RegexOption.IGNORE_CASE
         )
+
+        private val DIRECT_BUILD_AUTHORIZATION_REGEX = Regex(
+            """\b(do\s+it|make\s+it|build\s+it|built\s+it|code\s+it|write\s+it|create\s+it|generate\s+it|genrate\s+it|go\s+ahead|proceed|ship\s+it|start\s+building|just\s+(?:do|make|build|built|create|write|generate|genrate)\s+it|all\s+confirm|confirm(?:ed)?\s*(?:now|please|pls|plz)?|from\s+scratch|stop\s+yap(?:ping)?|kar\s+do|bana\s+do|banao)\b""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val PENDING_OFFER_ASSISTANT_REGEX = Regex(
+            """\b(would\s+you\s+like\s+me\s+to|do\s+you\s+want\s+me\s+to|should\s+i\s+(?:generate|build|create|write|make|update|proceed|start)|please\s+(?:explicitly\s+)?(?:confirm|request|state|reply|let\s+me\s+know)|let\s+me\s+know\s+if\s+you|specific\s+preferences|which\s+features|what\s+features|ready\s+for\s+me\s+to\s+(?:generate|build|code)|confirm\s+that\s+you|to\s+proceed\s+with\s+building|to\s+generate\s+the\s+complete|complete\s+html|code\s+package|i\s+will\s+update\s+the|i\s+can\s+build)\b""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val HISTORY_CODE_TOPIC_REGEX = Regex(
+            """\b(html|css|javascript|code|calculator|app|website|web\s*app|game|dashboard|timer|todo|ui|component|script|python|kotlin|react|button|dark/light\s+mode|keyboard\s+support|single[\s-]file)\b""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val PURE_GRATITUDE_OR_BYE_REGEX = Regex(
+            """^(?:thanks|thank\s+you|thank\s+u|thx|ty|tysm|shukriya|dhanyavad|bye|goodbye|see\s+ya|cya|no\s+thanks|no\s+need|never\s+mind|nevermind|cancel|stop|skip)[!.\s]*$""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val SHORT_AFFIRMATION_OR_FEATURE_REPLY_REGEX = Regex(
+            """^(?:yes|yeah|yep|yup|yea|ya|sure|ok|okay|okie|oki|k|kk|alright|aight|all|all\s+of\s+(?:them|these|those)|both|either|anything|any|default|defaults|standard|basic|normal|normal\s+features?|standard\s+features?|basic\s+features?|all\s+features?|everything|confirm|confirmed|go|go\s+ahead|proceed|start|now|do\s+it|make\s+it|build\s+it|built\s+it|just\s+do\s+it|just\s+make\s+it|just\s+build\s+it|just\s+built\s+it|no\s+(?:other\s+)?preference(?:s)?.*|haan|han|ji|theek\s+hai|thik\s+hai|kar\s+do|bana\s+do|banao)[!.,\s]*$""",
+            RegexOption.IGNORE_CASE
+        )
+
+        fun isBuildAuthorizationReply(prompt: String): Boolean {
+            val trimmed = prompt.trim()
+            if (trimmed.isEmpty() || trimmed.length > 120) return false
+            return DIRECT_BUILD_AUTHORIZATION_REGEX.containsMatchIn(trimmed)
+        }
+
+        fun hasPendingCodeOfferInHistory(recentHistory: List<ChatMessage>): Boolean {
+            if (recentHistory.isEmpty()) return false
+            val lastAssistant = recentHistory.asReversed().firstOrNull { it.role == "assistant" } ?: return false
+            val lastAssistantText = (lastAssistant.activeBranch()?.content ?: lastAssistant.content).trim()
+            if (lastAssistantText.isBlank()) return false
+
+            val hasCodeFence = lastAssistantText.contains("```")
+            if (hasCodeFence) {
+                // If the assistant already delivered code AND did not end with a pending offer to generate more code,
+                // treat follow-ups like "ok" / "got it" / "thanks" as casual acknowledgments.
+                val tail = lastAssistantText.substringAfterLast("```").trim()
+                return PENDING_OFFER_ASSISTANT_REGEX.containsMatchIn(tail) &&
+                    HISTORY_CODE_TOPIC_REGEX.containsMatchIn(tail)
+            }
+
+            if (PENDING_OFFER_ASSISTANT_REGEX.containsMatchIn(lastAssistantText)) {
+                val recentWindow = recentHistory.takeLast(6).joinToString("\n") { it.activeBranch()?.content ?: it.content }
+                if (HISTORY_CODE_TOPIC_REGEX.containsMatchIn(recentWindow)) {
+                    return true
+                }
+            }
+
+            // Also catch interactive feature proposals ending with a question during a build conversation
+            // (never trigger on plain conceptual Q&A explanations like "What is HTML?" with bullet points and no question).
+            val lastUserText = recentHistory.asReversed()
+                .firstOrNull { it.role == "user" }
+                ?.let { it.activeBranch()?.content ?: it.content }
+                ?.trim()
+                .orEmpty()
+            val lastUserWasConceptualQa = CONCEPTUAL_QUESTION_REGEX.containsMatchIn(lastUserText) &&
+                !EXPLICIT_CODE_ACTION_REGEX.containsMatchIn(lastUserText)
+            val looksLikeFeatureProposal = !lastUserWasConceptualQa &&
+                lastAssistantText.contains("?") &&
+                HISTORY_CODE_TOPIC_REGEX.containsMatchIn(lastAssistantText)
+            return looksLikeFeatureProposal
+        }
 
         fun isIdentityQuestion(prompt: String): Boolean {
             val trimmed = prompt.trim()
@@ -1258,26 +1521,59 @@ class OxyGeminiSideBrain {
         fun classifyCloudTurnIntent(
             prompt: String,
             hasAttachedCodeOrDoc: Boolean = false,
-            hasActiveProjectContext: Boolean = false
+            hasActiveProjectContext: Boolean = false,
+            recentHistory: List<ChatMessage> = emptyList(),
+            hasAttachedImage: Boolean = false
         ): CloudTurnIntent {
             val trimmed = prompt.trim()
-            if (trimmed.isEmpty() || OxyDiffPatchEngine.isSimpleGreetingOrAck(trimmed)) {
-                return CloudTurnIntent.CASUAL_ACK_OR_GREETING
+            if (trimmed.isEmpty()) {
+                return if (hasAttachedImage || hasAttachedCodeOrDoc) {
+                    CloudTurnIntent.QUESTION_OR_DISCUSSION
+                } else {
+                    CloudTurnIntent.CASUAL_ACK_OR_GREETING
+                }
             }
             if (isIdentityQuestion(trimmed)) {
                 return CloudTurnIntent.IDENTITY_QUERY
             }
+
             val lower = trimmed.lowercase()
+            val scrubbed = listOf("barcode", "qr code", "zip code", "pin code", "postal code", "cheat code", "dress code", "fix grammar", "fix my grammar")
+                .fold(lower) { acc, term -> acc.replace(term, " ") }
+            val isLocalOrUtility = OxyPromptUnderstanding.isTrueLocalPlaceQuery(scrubbed) ||
+                OxyPromptUnderstanding.isWeatherQuery(scrubbed) ||
+                OxyPromptUnderstanding.extractCurrencyConversion(scrubbed) != null
+
+            // Check pending code offer / build confirmation BEFORE greeting/ack classification so
+            // natural replies like "yes", "ok", "all", "do it", "make it", "normal features",
+            // "no other preference just built it", "genrate from scratch" IMMEDIATELY generate code!
+            val pendingCodeOffer = hasPendingCodeOfferInHistory(recentHistory)
+            if (!isLocalOrUtility && !PURE_GRATITUDE_OR_BYE_REGEX.matches(trimmed)) {
+                if (isBuildAuthorizationReply(trimmed)) {
+                    return CloudTurnIntent.CODE_OR_UI_REQUEST
+                }
+                if (pendingCodeOffer) {
+                    val isPureNewQuestion = CONCEPTUAL_QUESTION_REGEX.containsMatchIn(trimmed) &&
+                        !EXPLICIT_CODE_ACTION_REGEX.containsMatchIn(trimmed) &&
+                        trimmed.length > 24
+                    if (!isPureNewQuestion && (
+                            SHORT_AFFIRMATION_OR_FEATURE_REPLY_REGEX.matches(trimmed) ||
+                                trimmed.split(Regex("\\s+")).size <= 14 ||
+                                CODE_OR_UI_REQUEST_REGEX.containsMatchIn(scrubbed)
+                            )
+                    ) {
+                        return CloudTurnIntent.CODE_OR_UI_REQUEST
+                    }
+                }
+            }
+
+            if (OxyDiffPatchEngine.isSimpleGreetingOrAck(trimmed) && !hasAttachedImage && !hasAttachedCodeOrDoc) {
+                return CloudTurnIntent.CASUAL_ACK_OR_GREETING
+            }
             if (hasAttachedCodeOrDoc || hasActiveProjectContext) {
                 return CloudTurnIntent.CODE_OR_UI_REQUEST
             }
-            // Non-code exclusions like "fix my grammar" or "power bank" or "find nearest petrol pump"
-            val scrubbed = listOf("barcode", "qr code", "zip code", "pin code", "postal code", "cheat code", "dress code", "fix grammar", "fix my grammar")
-                .fold(lower) { acc, term -> acc.replace(term, " ") }
-            if (OxyPromptUnderstanding.isTrueLocalPlaceQuery(scrubbed) ||
-                OxyPromptUnderstanding.isWeatherQuery(scrubbed) ||
-                OxyPromptUnderstanding.extractCurrencyConversion(scrubbed) != null
-            ) {
+            if (isLocalOrUtility) {
                 return CloudTurnIntent.QUESTION_OR_DISCUSSION
             }
             if (CONCEPTUAL_QUESTION_REGEX.containsMatchIn(trimmed) &&
@@ -1301,9 +1597,12 @@ class OxyGeminiSideBrain {
 
         internal fun selectCloudPrimaryAndFallback(
             deepThinkEnabled: Boolean,
-            preferUltraFastStreaming: Boolean = true
+            preferUltraFastStreaming: Boolean = true,
+            turnIntent: CloudTurnIntent = CloudTurnIntent.QUESTION_OR_DISCUSSION
         ): Pair<String, String> {
-            return if (!deepThinkEnabled && preferUltraFastStreaming) {
+            val isTrivialTurn = turnIntent == CloudTurnIntent.CASUAL_ACK_OR_GREETING ||
+                turnIntent == CloudTurnIntent.IDENTITY_QUERY
+            return if (!deepThinkEnabled && preferUltraFastStreaming && isTrivialTurn) {
                 FALLBACK_MODEL_NAME to PRIMARY_MODEL_NAME
             } else {
                 PRIMARY_MODEL_NAME to FALLBACK_MODEL_NAME
