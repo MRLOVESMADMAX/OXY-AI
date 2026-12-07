@@ -50,6 +50,24 @@ data class OxyRemoteModelInfo(
  */
 object OxyRemoteApiClient {
 
+    private const val CLIENT_USER_AGENT = "OXY-Android-Client/4.8"
+
+    private fun openHttpConnection(
+        endpointUrl: String,
+        method: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int
+    ): HttpURLConnection {
+        return (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
+            // Never silently follow redirects so Authorization headers cannot leak across hosts.
+            instanceFollowRedirects = false
+            setRequestProperty("User-Agent", CLIENT_USER_AGENT)
+        }
+    }
+
     suspend fun pingServer(baseUrl: String): OxyServerPingResult = withContext(Dispatchers.IO) {
         val normalizedUrl = OxyApiServerRuntime.normalizeBaseUrl(baseUrl)
         if (!OxyApiServerRuntime.isValidServerUrl(normalizedUrl)) {
@@ -59,11 +77,12 @@ object OxyRemoteApiClient {
             )
         }
         val startMs = System.currentTimeMillis()
-        val conn = (URL("$normalizedUrl/v1/health").openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 5_000
-            readTimeout = 5_000
-        }
+        val conn = openHttpConnection(
+            endpointUrl = "$normalizedUrl/v1/health",
+            method = "GET",
+            connectTimeoutMs = 8_000,
+            readTimeoutMs = 10_000
+        )
         try {
             val code = conn.responseCode
             val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
@@ -89,9 +108,14 @@ object OxyRemoteApiClient {
                 )
             }
         } catch (t: Throwable) {
+            val fallbackMsg = if (normalizedUrl.startsWith("https://", ignoreCase = true)) {
+                "Remote HTTPS endpoint unreachable. Verify Cloudflare Tunnel is active."
+            } else {
+                "Host unreachable on Wi-Fi/LAN"
+            }
             OxyServerPingResult(
                 online = false,
-                errorMessage = t.localizedMessage ?: "Host unreachable on Wi-Fi/LAN"
+                errorMessage = t.localizedMessage ?: fallbackMsg
             )
         } finally {
             conn.disconnect()
@@ -108,10 +132,12 @@ object OxyRemoteApiClient {
         if (!OxyApiServerRuntime.isValidServerUrl(normalizedUrl)) {
             return@withContext Result.failure(IllegalArgumentException("Invalid server URL"))
         }
-        val conn = (URL("$normalizedUrl/v1/models").openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 6_000
-            readTimeout = 10_000
+        val conn = openHttpConnection(
+            endpointUrl = "$normalizedUrl/v1/models",
+            method = "GET",
+            connectTimeoutMs = 8_000,
+            readTimeoutMs = 15_000
+        ).apply {
             setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
             setRequestProperty("X-Oxy-Device-Id", localDeviceId)
             setRequestProperty("X-Oxy-Device-Name", localDeviceName)
@@ -162,10 +188,12 @@ object OxyRemoteApiClient {
         if (!OxyApiServerRuntime.isValidServerUrl(normalizedUrl)) {
             return@withContext Result.failure(IllegalArgumentException("Invalid server URL"))
         }
-        val conn = (URL("$normalizedUrl/v1/models/select").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 6_000
-            readTimeout = 20_000
+        val conn = openHttpConnection(
+            endpointUrl = "$normalizedUrl/v1/models/select",
+            method = "POST",
+            connectTimeoutMs = 8_000,
+            readTimeoutMs = 25_000
+        ).apply {
             doOutput = true
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
@@ -202,7 +230,7 @@ object OxyRemoteApiClient {
         if (!OxyApiServerRuntime.isValidServerUrl(normalizedUrl)) {
             return@withContext OxyPairHandshakeResult(
                 approved = false,
-                message = "Enter a valid server URL like http://192.168.1.42:8787"
+                message = "Enter a valid HTTPS tunnel URL (e.g. https://your-tunnel.trycloudflare.com) or LAN URL (e.g. http://192.168.1.42:8000)"
             )
         }
         val cleanKey = apiKey.trim()
@@ -213,10 +241,12 @@ object OxyRemoteApiClient {
             )
         }
 
-        val conn = (URL("$normalizedUrl/v1/pair").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 8_000
-            readTimeout = 65_000
+        val conn = openHttpConnection(
+            endpointUrl = "$normalizedUrl/v1/pair",
+            method = "POST",
+            connectTimeoutMs = 10_000,
+            readTimeoutMs = 65_000
+        ).apply {
             doOutput = true
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             setRequestProperty("Authorization", "Bearer $cleanKey")
@@ -256,9 +286,14 @@ object OxyRemoteApiClient {
                 OxyPairHandshakeResult(approved = false, message = errMsg)
             }
         } catch (t: Throwable) {
+            val fallbackMsg = if (normalizedUrl.startsWith("https://", ignoreCase = true)) {
+                "Could not reach remote HTTPS endpoint. Verify Cloudflare Tunnel is running in Termux."
+            } else {
+                "Could not reach OXY API Server. Ensure both devices are on the same Wi-Fi/hotspot."
+            }
             OxyPairHandshakeResult(
                 approved = false,
-                message = t.localizedMessage ?: "Could not reach OXY API Server. Ensure both devices are on the same Wi-Fi/hotspot."
+                message = t.localizedMessage ?: fallbackMsg
             )
         } finally {
             conn.disconnect()
@@ -287,7 +322,7 @@ object OxyRemoteApiClient {
 
         val startMs = System.currentTimeMillis()
         val messagesArr = JSONArray()
-        recentHistory.takeLast(6).forEach { msg ->
+        recentHistory.takeLast(20).forEach { msg ->
             val content = (msg.activeBranch()?.content ?: msg.content).trim()
             if (content.isNotBlank()) {
                 messagesArr.put(
@@ -308,14 +343,17 @@ object OxyRemoteApiClient {
             put("messages", messagesArr)
             put("deep_think", deepThinkEnabled)
             put("tool_mode", toolMode.name)
-            if (toolContext.isNotBlank()) put("tool_context", toolContext.take(4000))
-            if (!activeProjectContext.isNullOrBlank()) put("project_context", activeProjectContext.take(5000))
+            put("max_tokens", 65536)
+            if (toolContext.isNotBlank()) put("tool_context", toolContext.take(24000))
+            if (!activeProjectContext.isNullOrBlank()) put("project_context", activeProjectContext.take(32000))
         }
 
-        val conn = (URL("$normalizedUrl/v1/chat/completions").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = 10_000
-            readTimeout = 180_000
+        val conn = openHttpConnection(
+            endpointUrl = "$normalizedUrl/v1/chat/completions",
+            method = "POST",
+            connectTimeoutMs = 12_000,
+            readTimeoutMs = 180_000
+        ).apply {
             doOutput = true
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             setRequestProperty("Accept", "text/event-stream")
@@ -344,6 +382,8 @@ object OxyRemoteApiClient {
             var inputTokens = 0
             var outputTokens = 0
             var wasTruncated = false
+            var sawStreamTerminator = false
+            var lastUiEmitMs = 0L
 
             BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).use { reader ->
                 while (true) {
@@ -351,10 +391,17 @@ object OxyRemoteApiClient {
                     val line = reader.readLine() ?: break
                     if (!line.startsWith("data:")) continue
                     val dataStr = line.substring(5).trim()
-                    if (dataStr == "[DONE]") break
+                    if (dataStr == "[DONE]") {
+                        sawStreamTerminator = true
+                        break
+                    }
                     if (dataStr.isEmpty()) continue
 
                     val chunk = runCatching { JSONObject(dataStr) }.getOrNull() ?: continue
+                    val sseError = chunk.optString("error", "").trim()
+                    if (sseError.isNotBlank()) {
+                        throw IllegalStateException(sseError)
+                    }
                     val modelStr = chunk.optString("model", "").trim()
                     if (modelStr.isNotBlank()) remoteModelName = modelStr
                     val tps = chunk.optDouble("oxy_tps", -1.0)
@@ -362,6 +409,7 @@ object OxyRemoteApiClient {
 
                     val finalText = chunk.optString("oxy_final_text", "")
                     if (finalText.isNotEmpty()) {
+                        sawStreamTerminator = true
                         finalTextOverride = finalText
                         inputTokens = chunk.optInt("oxy_input_tokens", inputTokens)
                         outputTokens = chunk.optInt("oxy_output_tokens", outputTokens)
@@ -385,13 +433,19 @@ object OxyRemoteApiClient {
                         }
                     }
 
-                    val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-                    if (accumulated.isNotEmpty()) {
-                        val estTps = if (latestTps > 0f) latestTps else ((accumulated.length / 3.4f) / (elapsed / 1000f))
+                    val now = System.currentTimeMillis()
+                    if (accumulated.isNotEmpty() && (lastUiEmitMs == 0L || now - lastUiEmitMs >= 55L)) {
+                        lastUiEmitMs = now
+                        val elapsed = (now - startMs).coerceAtLeast(1L)
+                        val estTps = if (latestTps > 0f) latestTps else ((accumulated.length / 3.4f) / (elapsed.coerceAtLeast(250L) / 1000f)).coerceIn(1f, 320f)
                         onStatsUpdate(estTps, elapsed)
                         onTokenDelta(accumulated.toString())
                     }
                 }
+            }
+
+            if (!sawStreamTerminator && accumulated.isNotEmpty()) {
+                wasTruncated = true
             }
 
             val finalAnswer = (finalTextOverride ?: accumulated.toString()).trim()
@@ -399,7 +453,7 @@ object OxyRemoteApiClient {
             val secStr = String.format(Locale.US, "%.1fs", elapsed / 1000f)
             val resolvedOut = if (outputTokens > 0) outputTokens else (finalAnswer.length / 3.4f).toInt().coerceAtLeast(1)
             val resolvedIn = if (inputTokens > 0) inputTokens else (userPrompt.length / 3.4f).toInt().coerceAtLeast(1)
-            val finalTps = if (latestTps > 0f) latestTps else (resolvedOut / (elapsed / 1000f)).coerceIn(0f, 999f)
+            val finalTps = if (latestTps > 0f) latestTps else (resolvedOut / (elapsed.coerceAtLeast(250L) / 1000f)).coerceIn(0f, 320f)
 
             GenerationOutcome(
                 fullText = finalAnswer,

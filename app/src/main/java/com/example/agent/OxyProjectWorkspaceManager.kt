@@ -604,6 +604,8 @@ class OxyProjectWorkspaceManager(
         }
 
         fun shouldAutoCreateProjectForPrompt(prompt: String, generatedMarkdown: String): Boolean {
+            if (OxyDiffPatchEngine.isSimpleGreetingOrAck(prompt)) return false
+            if (OxyGeminiSideBrain.isIdentityQuestion(prompt)) return false
             if (!generatedMarkdown.contains("```")) return false
             val lower = prompt.lowercase(Locale.ROOT)
             val hasBuildVerb = OxyPromptUnderstanding.containsAnyWordOrPhrase(lower, PROJECT_BUILD_VERBS)

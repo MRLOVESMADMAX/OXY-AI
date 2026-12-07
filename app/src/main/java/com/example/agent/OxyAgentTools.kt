@@ -642,7 +642,7 @@ class OxyAgentTools(
                         onTraceUpdate(
                             AgentTraceStep(
                                 title = "Intent Router",
-                                detail = "Direct on-device reasoning selected",
+                                detail = "Direct reasoning selected",
                                 status = TraceStepStatus.DONE,
                                 durationMs = elapsed
                             )
@@ -794,7 +794,21 @@ class OxyAgentTools(
                 if (!resp.isSuccessful) {
                     return SingleToolOutput(error = "Website returned HTTP ${resp.code}")
                 }
-                resp.body?.string().orEmpty()
+                val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                val looksReadable = contentType.isBlank() ||
+                    contentType.contains("text/") ||
+                    contentType.contains("html") ||
+                    contentType.contains("xml") ||
+                    contentType.contains("json") ||
+                    contentType.contains("javascript")
+                if (!looksReadable) {
+                    return SingleToolOutput(error = "Unsupported non-text content ($contentType)")
+                }
+                val body = resp.body ?: return@use ""
+                val source = body.source()
+                source.request(512L * 1024L)
+                val available = source.buffer.size.coerceAtMost(512L * 1024L)
+                source.buffer.clone().readString(available, java.nio.charset.StandardCharsets.UTF_8)
             }
 
             val titleMatch = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
@@ -1062,8 +1076,13 @@ class OxyAgentTools(
         val match = nearPattern.find(cleanLower)
         val candidateLocality = match?.groupValues?.getOrNull(1)?.trim().orEmpty()
         val isInvalidLocality = candidateLocality.isBlank() ||
-            candidateLocality in setOf("me", "here", "there", "my", "home", "location", "area", "place") ||
-            Regex("""^(?:a|an|the|nearest|closest|nearby|any|some)\b""").containsMatchIn(candidateLocality)
+            candidateLocality.lowercase() in setOf(
+                "me", "here", "there", "my", "home", "location", "area", "place",
+                "night", "tonight", "today", "tomorrow", "morning", "afternoon", "evening",
+                "midnight", "noon", "dawn", "dusk", "weekend", "open", "closed", "emergency"
+            ) ||
+            Regex("""^(?:a|an|the|nearest|closest|nearby|any|some|\d+\s*(?:hours?|hrs?|am|pm)|24\s*(?:x\s*7|hours?|hrs?))\b""", RegexOption.IGNORE_CASE)
+                .containsMatchIn(candidateLocality)
         val rawLocality = if (isInvalidLocality) "" else candidateLocality
         val rawPoi = if (match != null && !isInvalidLocality) {
             cleanLower.substring(0, match.range.first).trim()
@@ -1078,6 +1097,10 @@ class OxyAgentTools(
             )
             .replace(
                 Regex("""^(?:a|an|the|nearest|closest|nearby)\s+""", RegexOption.IGNORE_CASE),
+                ""
+            )
+            .replace(
+                Regex("""\s+(?:open\s+(?:at\s+)?(?:night|tonight|now|today|24\s*hours?)|open\s+now|24\s*hours?|at\s+(?:night|tonight))$""", RegexOption.IGNORE_CASE),
                 ""
             )
             .trim()
@@ -1985,17 +2008,34 @@ class OxyAgentTools(
             .header("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36")
             .build()
 
-        val html = httpClient.newCall(req).execute().use { resp ->
+        val postHtml = runCatching {
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) "" else resp.body?.string().orEmpty()
+            }
+        }.getOrDefault("")
+        val parsedPost = parseDuckDuckGoHtml(postHtml)
+        if (parsedPost.isNotEmpty()) return parsedPost
+
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val getReq = Request.Builder()
+            .url("https://html.duckduckgo.com/html/?q=$encoded&kl=in-en")
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36")
+            .build()
+        val getHtml = httpClient.newCall(getReq).execute().use { resp ->
             if (!resp.isSuccessful) return emptyList()
             resp.body?.string().orEmpty()
         }
+        return parseDuckDuckGoHtml(getHtml)
+    }
 
+    internal fun parseDuckDuckGoHtml(html: String): List<SearchHit> {
+        if (html.isBlank()) return emptyList()
         val linkRegex = Regex(
-            """<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>""",
+            """<a[^>]*class=['"][^'"]*\bresult__a\b[^'"]*['"][^>]*href=['"]([^'"]+)['"][^>]*>(.*?)</a>|<a[^>]*href=['"]([^'"]+)['"][^>]*class=['"][^'"]*\bresult__a\b[^'"]*['"][^>]*>(.*?)</a>""",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
         )
         val snippetRegex = Regex(
-            """<a[^>]*class="result__snippet"[^>]*>(.*?)</a>|<div[^>]*class="result__snippet"[^>]*>(.*?)</div>""",
+            """<(?:a|div|span)[^>]*class=['"][^'"]*\bresult__snippet\b[^'"]*['"][^>]*>(.*?)</(?:a|div|span)>""",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
         )
 
@@ -2003,13 +2043,23 @@ class OxyAgentTools(
         val snippets = snippetRegex.findAll(html).toList()
         val hits = mutableListOf<SearchHit>()
 
-        for (i in 0 until minOf(links.size, 6)) {
-            val rawHref = links[i].groupValues[1]
+        for (i in links.indices) {
+            if (hits.size >= 6) break
+            val m = links[i]
+            val rawHref = decodeHtmlEntities(m.groupValues[1].ifBlank { m.groupValues[3] }).trim()
+            val rawTitle = m.groupValues[2].ifBlank { m.groupValues[4] }
             val resolvedUrl = resolveDdgRedirect(rawHref)
-            val title = decodeHtmlEntities(links[i].groupValues[2].replace(Regex("<[^>]+>"), "")).trim()
-            val snippetRaw = snippets.getOrNull(i)?.let { m ->
-                m.groupValues[1].ifBlank { m.groupValues[2] }
-            }.orEmpty()
+            if (resolvedUrl.contains("duckduckgo.com/y.js", ignoreCase = true) ||
+                resolvedUrl.contains("ad_domain=", ignoreCase = true)
+            ) {
+                continue
+            }
+            val title = decodeHtmlEntities(rawTitle.replace(Regex("<[^>]+>"), "")).trim()
+            val nextStart = links.getOrNull(i + 1)?.range?.first ?: html.length
+            val alignedSnippetMatch = snippets.firstOrNull { sm ->
+                sm.range.first > m.range.last && sm.range.first < nextStart
+            }
+            val snippetRaw = alignedSnippetMatch?.groupValues?.getOrNull(1).orEmpty()
             val snippet = decodeHtmlEntities(snippetRaw.replace(Regex("<[^>]+>"), "")).trim()
 
             if (title.isNotBlank() && resolvedUrl.startsWith("http")) {
@@ -2050,13 +2100,23 @@ class OxyAgentTools(
         val links = linkRegex.findAll(html).toList()
         val snippets = snippetRegex.findAll(html).toList()
         val hits = mutableListOf<SearchHit>()
-        for (i in 0 until minOf(links.size, 6)) {
+        for (i in links.indices) {
+            if (hits.size >= 6) break
             val m = links[i]
-            val rawHref = m.groupValues[1].ifBlank { m.groupValues[3] }
+            val rawHref = decodeHtmlEntities(m.groupValues[1].ifBlank { m.groupValues[3] }).trim()
             val rawTitle = m.groupValues[2].ifBlank { m.groupValues[4] }
             val resolvedUrl = resolveDdgRedirect(rawHref)
+            if (resolvedUrl.contains("duckduckgo.com/y.js", ignoreCase = true) ||
+                resolvedUrl.contains("ad_domain=", ignoreCase = true)
+            ) {
+                continue
+            }
             val title = decodeHtmlEntities(rawTitle.replace(Regex("<[^>]+>"), "")).trim()
-            val snippet = snippets.getOrNull(i)?.groupValues?.getOrNull(1)
+            val nextStart = links.getOrNull(i + 1)?.range?.first ?: html.length
+            val alignedSnippet = snippets.firstOrNull { sm ->
+                sm.range.first > m.range.last && sm.range.first < nextStart
+            } ?: snippets.getOrNull(i)
+            val snippet = alignedSnippet?.groupValues?.getOrNull(1)
                 ?.let { decodeHtmlEntities(it.replace(Regex("<[^>]+>"), "")).trim() }
                 .orEmpty()
             if (title.isNotBlank() && resolvedUrl.startsWith("http")) {
@@ -2142,14 +2202,33 @@ class OxyAgentTools(
             .joinToString("\n")
     }
 
-    private fun decodeHtmlEntities(input: String): String = input
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
+    internal fun decodeHtmlEntities(input: String): String {
+        val named = input
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&nbsp;", " ")
+            .replace("&rsquo;", "\u2019")
+            .replace("&lsquo;", "\u2018")
+            .replace("&rdquo;", "\u201D")
+            .replace("&ldquo;", "\u201C")
+            .replace("&ndash;", "\u2013")
+            .replace("&mdash;", "\u2014")
+            .replace("&hellip;", "...")
+        val decReplaced = Regex("&#(\\d+);").replace(named) { m ->
+            m.groupValues[1].toIntOrNull()?.takeIf { it in 9..0x10FFFF }?.let { code ->
+                runCatching { String(Character.toChars(code)) }.getOrNull()
+            } ?: m.value
+        }
+        return Regex("&#x([0-9a-fA-F]+);").replace(decReplaced) { m ->
+            m.groupValues[1].toIntOrNull(16)?.takeIf { it in 9..0x10FFFF }?.let { code ->
+                runCatching { String(Character.toChars(code)) }.getOrNull()
+            } ?: m.value
+        }
+    }
 
     private fun formatBytes(bytes: Long): String = when {
         bytes < 1024L -> "$bytes B"

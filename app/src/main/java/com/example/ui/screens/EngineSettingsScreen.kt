@@ -334,6 +334,7 @@ fun EngineSettingsScreen(
                 TokenUsageDashboardCard(
                     usage = tokenUsage,
                     palette = palette,
+                    syncedAccountEmail = if (!isLocalAccount) userEmail else null,
                     onResetUsage = onResetTokenUsage
                 )
 
@@ -416,12 +417,12 @@ fun EngineSettingsScreen(
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Column {
                                     Text(
-                                        text = "Turbo Speed Mode (15+ tok/s)",
+                                        text = "Turbo Cool Mode",
                                         style = MaterialTheme.typography.titleSmall,
                                         color = palette.textPrimary
                                     )
                                     Text(
-                                        text = "Uses lean 2K GPU KV cache + fast sampling for peak speed on Qwen3 1.7B Int4 / 0.6B.",
+                                        text = "Keeps local GPU/NPU idle while online and throttles UI updates to reduce device heat.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = palette.textSecondary
                                     )

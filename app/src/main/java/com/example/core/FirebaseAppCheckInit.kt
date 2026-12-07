@@ -70,3 +70,37 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         Log.e(TAG, "Failed to initialize Firebase App Check", e)
     }
 }
+
+data class AppCheckDiagnosticInfo(
+    val isDebugBuild: Boolean,
+    val hasHarnessIntentToken: Boolean,
+    val persistedDebugToken: String?
+) {
+    val isPhoneDebugWithoutHarnessToken: Boolean
+        get() = isDebugBuild && !hasHarnessIntentToken
+}
+
+fun inspectAppCheckStatus(context: Context, intent: Intent? = null): AppCheckDiagnosticInfo {
+    val hasIntentToken = !intent?.getStringExtra(DEBUG_TOKEN_EXTRA).isNullOrBlank()
+    val savedToken = if (BuildConfig.DEBUG) {
+        runCatching {
+            if (FirebaseApp.getApps(context).isEmpty()) {
+                FirebaseApp.initializeApp(context)
+            }
+            val persistenceKey = FirebaseApp.getInstance().persistenceKey
+            val prefs = context.getSharedPreferences(
+                "$DEBUG_STORE_PREFIX$persistenceKey",
+                Context.MODE_PRIVATE
+            )
+            prefs.getString(DEBUG_SECRET_KEY, null)?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    } else {
+        null
+    }
+    return AppCheckDiagnosticInfo(
+        isDebugBuild = BuildConfig.DEBUG,
+        hasHarnessIntentToken = hasIntentToken,
+        persistedDebugToken = savedToken
+    )
+}
+

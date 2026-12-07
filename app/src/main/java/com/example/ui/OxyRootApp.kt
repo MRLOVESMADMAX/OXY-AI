@@ -110,8 +110,11 @@ import com.example.agent.OxyMediaCache
 import com.example.agent.OxyOnDeviceRunner
 import com.example.agent.OxyProjectWorkspaceManager
 import com.example.agent.OxyTtsController
+import androidx.compose.material.icons.rounded.Terminal
 import com.example.core.OxyBackgroundTaskRuntime
 import com.example.core.OxyNetworkMonitor
+import com.example.core.OxyOwnerAccessPolicy
+import com.example.core.OxyServerAccessRepository
 import com.example.data.OxyFirestoreRepository
 import com.example.data.OxyLocalGuestRepository
 import com.example.data.OxySettingsRepository
@@ -128,6 +131,7 @@ import com.example.ui.screens.EngineSettingsScreen
 import com.example.ui.screens.ModelPickerScreen
 import com.example.ui.screens.OxyApiHubScreen
 import com.example.ui.screens.OxyDeviceApprovalDialog
+import com.example.ui.screens.OxyOwnerTerminalScreen
 import com.example.ui.theme.OxyPalette
 import com.example.ui.theme.OxyTheme
 import com.example.viewmodel.ActiveTaskConflictTrigger
@@ -136,7 +140,7 @@ import com.example.viewmodel.OxyAgentViewModel
 import kotlinx.coroutines.launch
 
 private enum class OxyDestination {
-    MODEL_PICKER, CHAT, STUDIO, SETTINGS, API_HUB
+    MODEL_PICKER, CHAT, STUDIO, SETTINGS, API_HUB, OWNER_TERMINAL
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -177,6 +181,7 @@ fun OxyRootApp(
                 val networkMonitor = OxyNetworkMonitor(appContext)
                 val onDeviceRunner = OxyBackgroundTaskRuntime.getOrCreateRunner(appContext)
                 val projectWorkspaceManager = OxyBackgroundTaskRuntime.getOrCreateProjectManager(appContext)
+                val serverAccessRepo = if (isLocalAccount) null else OxyServerAccessRepository(appContext)
                 OxyAgentViewModel(
                     firestoreRepository = repo,
                     settingsRepository = settingsRepository,
@@ -185,7 +190,11 @@ fun OxyRootApp(
                     mediaCache = mediaCache,
                     networkMonitor = networkMonitor,
                     projectWorkspaceManager = projectWorkspaceManager,
-                    appContext = appContext
+                    appContext = appContext,
+                    userEmail = userEmail,
+                    isLocalAccount = isLocalAccount,
+                    serverAccessRepository = serverAccessRepo,
+                    currentUserId = currentUserId
                 )
             }
         }
@@ -199,15 +208,23 @@ fun OxyRootApp(
     val tokenUsage by viewModel.tokenUsage.collectAsStateWithLifecycle()
     val hasReadyOfflineModel by viewModel.hasReadyOfflineModel.collectAsStateWithLifecycle()
     val settingsLoaded by viewModel.settingsLoaded.collectAsStateWithLifecycle()
+    val autoSetupState by viewModel.autoSetupState.collectAsStateWithLifecycle()
+    val terminalInstallStatus by viewModel.terminalInstallStatus.collectAsStateWithLifecycle()
+    val terminalLines by viewModel.terminalLines.collectAsStateWithLifecycle()
+    val isTerminalRunning by viewModel.isTerminalRunning.collectAsStateWithLifecycle()
+    val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
 
     var destination by rememberSaveable { mutableStateOf(OxyDestination.CHAT) }
     var hasAppliedInitialDestination by rememberSaveable { mutableStateOf(false) }
     var hasVisitedChat by rememberSaveable { mutableStateOf(true) }
 
-    LaunchedEffect(settingsLoaded, settings.hasCompletedInitialModelPicker, hasReadyOfflineModel, settings.onDeviceModelPath) {
+    LaunchedEffect(settingsLoaded, isOnline, settings.hasCompletedInitialModelPicker, hasReadyOfflineModel, settings.onDeviceModelPath) {
         if (settingsLoaded && !hasAppliedInitialDestination) {
             hasAppliedInitialDestination = true
-            val shouldOpenPicker = !settings.hasCompletedInitialModelPicker &&
+            val hasActiveBgTask = OxyBackgroundTaskRuntime.streamingDraft.value?.active == true
+            val shouldOpenPicker = !hasActiveBgTask &&
+                !isOnline &&
+                !settings.hasCompletedInitialModelPicker &&
                 !hasReadyOfflineModel &&
                 settings.onDeviceModelPath.isBlank()
             if (shouldOpenPicker) {
@@ -220,7 +237,6 @@ fun OxyRootApp(
     var renamingConv by remember { mutableStateOf<Conversation?>(null) }
     var showModelSwitcherSheet by remember { mutableStateOf(false) }
 
-    val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
     val conversationsState by viewModel.conversationsState.collectAsStateWithLifecycle()
     val selectedConversationId by viewModel.selectedConversationId.collectAsStateWithLifecycle()
     val messagesState by viewModel.messagesState.collectAsStateWithLifecycle()
@@ -398,12 +414,20 @@ fun OxyRootApp(
             OxyApiHubScreen(
                 settings = settings,
                 serverState = apiServerState,
+                autoSetupState = autoSetupState,
                 remotePairState = remotePairState,
                 remotePingResult = remotePingResult,
                 isPingingRemote = isPingingRemote,
                 remoteHostModels = remoteHostModels,
                 isSwitchingRemoteModel = isSwitchingRemoteModel,
                 hasLocalOfflineModel = hasLocalOfflineModel,
+                isSuperOwner = viewModel.isSuperOwner,
+                onAutoSetupEndpoint = { viewModel.autoSetupPublicEndpoint() },
+                onSaveAndVerifyPublicUrl = { viewModel.saveAndVerifyPublicEndpointUrl(it) },
+                onClearPublicUrl = { viewModel.clearPublicEndpointUrl() },
+                onOpenOwnerTerminal = {
+                    if (viewModel.isSuperOwner) destination = OxyDestination.OWNER_TERMINAL
+                },
                 onBack = { destination = OxyDestination.CHAT },
                 onRefreshNetwork = { viewModel.refreshApiServerNetworkInfo() },
                 onOpenModelPicker = { destination = OxyDestination.MODEL_PICKER },
@@ -421,6 +445,31 @@ fun OxyRootApp(
                 onSelectRemoteModel = { viewModel.selectRemoteHostModel(it) },
                 onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
             )
+        }
+
+        OxyDestination.OWNER_TERMINAL -> {
+            if (viewModel.isSuperOwner) {
+                OxyOwnerTerminalScreen(
+                    ownerEmail = userEmail ?: OxyOwnerAccessPolicy.SUPER_OWNER_EMAIL,
+                    installStatus = terminalInstallStatus,
+                    lines = terminalLines,
+                    isRunningCommand = isTerminalRunning,
+                    isServerRunning = apiServerState.isRunning,
+                    activePort = settings.apiServerPort,
+                    hasTermuxInstalled = viewModel.hasTermuxInstalled,
+                    onBack = { destination = OxyDestination.CHAT },
+                    onInstallPack = { viewModel.downloadOwnerTerminalPack() },
+                    onUninstallPack = { viewModel.uninstallOwnerTerminalPack() },
+                    onSubmitInput = { input, aiAuto -> viewModel.runOwnerTerminalInput(input, aiAuto) },
+                    onOpenTermux = { viewModel.openTermuxFromTerminal() },
+                    onClearConsole = { viewModel.clearOwnerTerminal() },
+                    onShowMessage = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } }
+                )
+            } else {
+                LaunchedEffect(Unit) {
+                    destination = OxyDestination.CHAT
+                }
+            }
         }
 
         OxyDestination.CHAT -> {
@@ -518,23 +567,6 @@ fun OxyRootApp(
                             )
 
                             SidebarNavRow(
-                                icon = Icons.Rounded.AutoAwesome,
-                                label = "Gemini Side Brain",
-                                badgeText = when {
-                                    researchBrowserState.sideBrain.isRunning -> "Active"
-                                    researchBrowserState.sideBrain.hasUnreadResult -> "Ready"
-                                    settings.geminiSideBrainEnabled -> "On"
-                                    else -> "Off"
-                                },
-                                palette = palette,
-                                onClick = {
-                                    scope.launch { drawerState.close() }
-                                    viewModel.openGeminiSideBrain()
-                                },
-                                tag = "drawer_side_brain_button"
-                            )
-
-                            SidebarNavRow(
                                 icon = Icons.Rounded.Memory,
                                 label = "Offline Models",
                                 palette = palette,
@@ -571,6 +603,20 @@ fun OxyRootApp(
                                 },
                                 tag = "drawer_api_hub_button"
                             )
+
+                            if (viewModel.isSuperOwner) {
+                                SidebarNavRow(
+                                    icon = Icons.Rounded.Terminal,
+                                    label = "Owner Terminal",
+                                    badgeText = if (terminalInstallStatus.isInstalled) "Ready" else "Install",
+                                    palette = palette,
+                                    onClick = {
+                                        scope.launch { drawerState.close() }
+                                        destination = OxyDestination.OWNER_TERMINAL
+                                    },
+                                    tag = "drawer_owner_terminal_button"
+                                )
+                            }
 
                             SidebarNavRow(
                                 icon = Icons.Rounded.Tune,
@@ -689,6 +735,7 @@ fun OxyRootApp(
                             SidebarTokenUsageCard(
                                 usage = tokenUsage,
                                 palette = palette,
+                                syncedAccountEmail = if (!isLocalAccount) userEmail else null,
                                 onClick = {
                                     scope.launch { drawerState.close() }
                                     destination = OxyDestination.SETTINGS
@@ -772,6 +819,13 @@ fun OxyRootApp(
                                     }
                                 },
                                 title = {
+                                    val topBarEngineLabel = when {
+                                        settings.isRemoteServerConfigured ->
+                                            settings.remoteModelName.ifBlank { settings.remoteServerName.ifBlank { "Remote OXY" } }
+                                        isOnline -> "OXY 4.1"
+                                        hasReadyOfflineModel -> settings.activeModelDisplayName
+                                        else -> "OXY AI"
+                                    }
                                     Surface(
                                         shape = RoundedCornerShape(18.dp),
                                         color = palette.surface,
@@ -791,14 +845,14 @@ fun OxyRootApp(
                                                     .background(
                                                         when {
                                                             researchBrowserState.isAiBrowsing -> palette.blue
-                                                            hasReadyOfflineModel -> palette.green
+                                                            isOnline || hasReadyOfflineModel || settings.isRemoteServerConfigured -> palette.green
                                                             else -> palette.amber
                                                         }
                                                     )
                                             )
                                             Spacer(modifier = Modifier.width(7.dp))
                                             Text(
-                                                text = if (hasReadyOfflineModel) settings.activeModelDisplayName else "OXY AI",
+                                                text = topBarEngineLabel,
                                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                                 color = palette.textPrimary,
                                                 maxLines = 1,
@@ -828,23 +882,15 @@ fun OxyRootApp(
                                     }
 
                                     IconButton(
-                                        onClick = {
-                                            if (researchBrowserState.sideBrain.isRunning || researchBrowserState.sideBrain.hasUnreadResult) {
-                                                viewModel.openGeminiSideBrain()
-                                            } else {
-                                                viewModel.openResearchBrowser()
-                                            }
-                                        },
+                                        onClick = { viewModel.openResearchBrowser() },
                                         modifier = Modifier.testTag("top_browser_button")
                                     ) {
-                                        Box {
+                                        Box(contentAlignment = Alignment.TopEnd) {
                                             Icon(
                                                 imageVector = Icons.Rounded.TravelExplore,
-                                                contentDescription = "Open AI Research Browser & Gemini Side Brain",
+                                                contentDescription = "Open AI Research Browser",
                                                 tint = when {
-                                                    researchBrowserState.sideBrain.isRunning -> palette.geminiCyan
-                                                    researchBrowserState.isAiBrowsing -> palette.blue
-                                                    researchBrowserState.sideBrain.hasUnreadResult -> palette.geminiCyan
+                                                    researchBrowserState.isAiBrowsing || researchBrowserState.sideBrain.isRunning -> palette.geminiCyan
                                                     else -> palette.textSecondary
                                                 },
                                                 modifier = Modifier.size(21.dp)
@@ -852,7 +898,6 @@ fun OxyRootApp(
                                             if (researchBrowserState.sideBrain.isRunning || researchBrowserState.sideBrain.hasUnreadResult) {
                                                 Box(
                                                     modifier = Modifier
-                                                        .align(Alignment.TopEnd)
                                                         .size(7.dp)
                                                         .clip(CircleShape)
                                                         .background(palette.geminiCyan)
@@ -989,67 +1034,6 @@ fun OxyRootApp(
                                                 color = palette.geminiCyan
                                             )
                                         }
-                                    }
-                                }
-                            }
-
-                            AnimatedVisibility(
-                                visible = researchBrowserState.sideBrain.isRunning || researchBrowserState.sideBrain.hasUnreadResult
-                            ) {
-                                val sb = researchBrowserState.sideBrain
-                                Surface(
-                                    color = palette.geminiSurface,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { viewModel.openGeminiSideBrain() }
-                                        .testTag("side_brain_background_banner")
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-                                    ) {
-                                        if (sb.isRunning) {
-                                            CircularProgressIndicator(
-                                                color = palette.geminiCyan,
-                                                strokeWidth = 2.dp,
-                                                modifier = Modifier.size(14.dp)
-                                            )
-                                        } else {
-                                            Icon(
-                                                imageVector = Icons.Rounded.AutoAwesome,
-                                                contentDescription = null,
-                                                tint = palette.geminiCyan,
-                                                modifier = Modifier.size(15.dp)
-                                            )
-                                        }
-                                        Text(
-                                            text = if (sb.isRunning) {
-                                                "Gemini Side Brain (Background): ${sb.statusText}"
-                                            } else {
-                                                "Gemini Side Brain ready • ${sb.activeGoal.take(36)}"
-                                            },
-                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                            color = palette.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        if (!sb.isRunning && sb.displayOutput.isNotBlank()) {
-                                            Text(
-                                                text = "Use",
-                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                                color = palette.green,
-                                                modifier = Modifier
-                                                    .clickable { viewModel.sendSideBrainOutputToChat() }
-                                                    .padding(horizontal = 6.dp, vertical = 2.dp)
-                                            )
-                                        }
-                                        Text(
-                                            text = "Open",
-                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                            color = palette.geminiCyan
-                                        )
                                     }
                                 }
                             }

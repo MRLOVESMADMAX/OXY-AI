@@ -11,10 +11,12 @@ import com.example.data.model.Conversation
 import com.example.data.model.MemoryFact
 import com.example.data.model.OxyToolMode
 import com.example.data.model.PromptTemplate
+import com.example.data.model.TokenUsageSnapshot
 import com.google.firebase.Timestamp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -104,6 +106,15 @@ interface OxyDataRepository {
 
     suspend fun exportWorkspaceJson(): Result<String>
     suspend fun importWorkspaceJson(rawJson: String): Result<Int>
+
+    // Cloud-synced token usage counters (Gmail / Google account)
+    fun observeCloudTokenUsage(): Flow<TokenUsageSnapshot?> = flowOf(null)
+    suspend fun syncTokenUsageSnapshot(snapshot: TokenUsageSnapshot): Result<Unit> = Result.success(Unit)
+    suspend fun recordCloudTokenUsageDelta(
+        inputTokens: Int,
+        outputTokens: Int,
+        todayDateKey: String
+    ): Result<TokenUsageSnapshot?> = Result.success(null)
 }
 
 /**

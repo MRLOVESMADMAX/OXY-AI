@@ -90,7 +90,7 @@ object OxyCodeStudioEngine {
         if (trimmed.isEmpty()) return trimmed
 
         val fused = fuseSplitWebCodeBlocks(trimmed)
-        val blockRegex = Regex("""```([A-Za-z0-9_+\-#.]*)[ \t]*\n([\s\S]*?)(?:```|$)""")
+        val blockRegex = Regex("""```([A-Za-z0-9_+\-#.]*)([ \t]+[^\r\n]*)?\r?\n([\s\S]*?)(?:```|$)""")
         var modified = false
         val rebuilt = StringBuilder(fused.length + 128)
         var cursor = 0
@@ -98,7 +98,8 @@ object OxyCodeStudioEngine {
         for (match in blockRegex.findAll(fused)) {
             rebuilt.append(fused, cursor, match.range.first)
             val lang = match.groupValues[1].trim()
-            val body = match.groupValues[2].trimEnd()
+            val headerAttrs = match.groupValues[2]
+            val body = match.groupValues[3].trimEnd()
             val lowerLang = lang.lowercase(Locale.ROOT)
             val isHtmlBlock = lowerLang in setOf("html", "htm") ||
                 body.trimStart().startsWith("<!doctype html", ignoreCase = true) ||
@@ -108,7 +109,7 @@ object OxyCodeStudioEngine {
                 val repaired = repairHtmlDocument(body, userPrompt = userPrompt, uiThemeId = uiThemeId)
                 if (repaired != body) modified = true
                 val outLang = if (lang.isBlank()) "html" else lang
-                rebuilt.append("```").append(outLang).append("\n")
+                rebuilt.append("```").append(outLang).append(headerAttrs).append("\n")
                 rebuilt.append(repaired)
                 rebuilt.append("\n```")
             } else {
@@ -158,7 +159,7 @@ object OxyCodeStudioEngine {
      * self-contained file, merges CSS into <style> and JS into <script> inside ONE ```html block.
      */
     fun fuseSplitWebCodeBlocks(markdown: String): String {
-        val blockRegex = Regex("""```([A-Za-z0-9_+\-#.]*)[ \t]*\n([\s\S]*?)```""")
+        val blockRegex = Regex("""```([A-Za-z0-9_+\-#.]*)([ \t]+[^\r\n]*)?\r?\n([\s\S]*?)```""")
         val matches = blockRegex.findAll(markdown).toList()
         if (matches.size < 2) return markdown
 
@@ -169,7 +170,7 @@ object OxyCodeStudioEngine {
 
         for (m in matches) {
             val lang = m.groupValues[1].trim().lowercase(Locale.ROOT)
-            val body = m.groupValues[2].trim()
+            val body = m.groupValues[3].trim()
             if (body.isEmpty()) continue
             when {
                 lang in setOf("html", "htm") ||
@@ -194,7 +195,8 @@ object OxyCodeStudioEngine {
         val targetHtml = htmlMatch ?: return markdown
         if (cssParts.isEmpty() && jsParts.isEmpty()) return markdown
 
-        var mergedHtml = targetHtml.groupValues[2].trim()
+        val htmlHeaderAttrs = targetHtml.groupValues[2]
+        var mergedHtml = targetHtml.groupValues[3].trim()
             .replace(Regex("""<link[^>]+rel=["']?stylesheet["']?[^>]*>""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""<script[^>]+src=["'][^"']+["'][^>]*>\s*</script>""", RegexOption.IGNORE_CASE), "")
 
@@ -221,18 +223,27 @@ object OxyCodeStudioEngine {
         }
 
         val firstBlockStart = consumedRanges.minOf { it.first }
+        val lastBlockEnd = consumedRanges.maxOf { it.last } + 1
         val intro = markdown.substring(0, firstBlockStart)
             .replace(Regex("""(?im)^\s*(?:#+\s*)?(?:html|index\.html|1\.\s*html)\s*:?\s*$"""), "")
             .trim()
+        val outro = if (lastBlockEnd < markdown.length) {
+            markdown.substring(lastBlockEnd).trim()
+        } else ""
 
         return buildString {
             if (intro.isNotBlank()) {
                 appendLine(intro)
                 appendLine()
             }
-            appendLine("```html")
+            appendLine("```html$htmlHeaderAttrs")
             appendLine(mergedHtml.trim())
             append("```")
+            if (outro.isNotBlank()) {
+                appendLine()
+                appendLine()
+                append(outro)
+            }
         }
     }
 
@@ -284,6 +295,13 @@ object OxyCodeStudioEngine {
             }
         }
 
+        // Balance any truncated CSS comments or unclosed `{` blocks inside <style>...</style>
+        val styleBlockRegex = Regex("""(<style\b[^>]*>)([\s\S]*?)(</style>)""", RegexOption.IGNORE_CASE)
+        html = styleBlockRegex.replace(html) { m ->
+            val fixedCss = closeUnclosedCssBraces(m.groupValues[2])
+            "${m.groupValues[1]}\n$fixedCss\n${m.groupValues[3]}"
+        }
+
         val openScriptCount = Regex("""<script\b""", RegexOption.IGNORE_CASE).findAll(html).count()
         val closeScriptCount = Regex("""</script>""", RegexOption.IGNORE_CASE).findAll(html).count()
         if (openScriptCount > closeScriptCount) {
@@ -304,6 +322,29 @@ object OxyCodeStudioEngine {
                 html = "$html$patchTail\n</script>"
             } else {
                 html = "$html\n</script>"
+            }
+        } else {
+            // Even when </script> is closed, balance positive trailing unclosed delimiters in inline <script>
+            val closedScriptRegex = Regex("""(<script\b([^>]*)>)([\s\S]*?)(</script>)""", RegexOption.IGNORE_CASE)
+            val lastInlineScript = closedScriptRegex.findAll(html)
+                .lastOrNull { !Regex("""\bsrc\s*=""", RegexOption.IGNORE_CASE).containsMatchIn(it.groupValues[2]) }
+            if (lastInlineScript != null) {
+                val jsBody = lastInlineScript.groupValues[3]
+                val balance = analyzeJsDelimiters(jsBody)
+                if (balance.brackets in 0..4 && balance.parens in 0..4 && balance.braces in 0..4 &&
+                    (balance.brackets > 0 || balance.parens > 0 || balance.braces > 0)
+                ) {
+                    val patchTail = buildString {
+                        if (balance.brackets > 0) repeat(balance.brackets) { append(']') }
+                        if (balance.parens > 0) repeat(balance.parens) { append(')') }
+                        if (balance.braces > 0) {
+                            append('\n')
+                            repeat(balance.braces) { append("}\n") }
+                        }
+                    }
+                    val updatedScript = "${lastInlineScript.groupValues[1]}$jsBody$patchTail${lastInlineScript.groupValues[4]}"
+                    html = html.replaceRange(lastInlineScript.range, updatedScript)
+                }
             }
         }
 
@@ -351,6 +392,67 @@ object OxyCodeStudioEngine {
      * `#f0f0f0`/`#fff` gray textbook background, or missing `<style>`) without touching
      * intentionally crafted modern dark/custom designs.
      */
+    internal fun closeUnclosedCssBraces(rawCss: String): String {
+        val trimmed = rawCss.trim()
+        if (trimmed.isEmpty()) return trimmed
+        var depth = 0
+        var inBlockComment = false
+        var quote: Char? = null
+        var i = 0
+        val n = trimmed.length
+        while (i < n) {
+            val c = trimmed[i]
+            if (inBlockComment) {
+                if (c == '*' && i + 1 < n && trimmed[i + 1] == '/') {
+                    inBlockComment = false
+                    i += 2
+                    continue
+                }
+                i++
+                continue
+            }
+            if (quote != null) {
+                if (c == '\\') {
+                    i += 2
+                    continue
+                }
+                if (c == quote) {
+                    quote = null
+                }
+                i++
+                continue
+            }
+            if (c == '/' && i + 1 < n && trimmed[i + 1] == '*') {
+                inBlockComment = true
+                i += 2
+                continue
+            }
+            if (c == '\'' || c == '"') {
+                quote = c
+                i++
+                continue
+            }
+            if (c == '{') {
+                depth++
+            } else if (c == '}' && depth > 0) {
+                depth--
+            }
+            i++
+        }
+        return buildString {
+            append(trimmed)
+            if (quote != null) append(quote)
+            if (inBlockComment) append(" */")
+            if (depth > 0) {
+                val lastSig = trimmed.trimEnd().lastOrNull()
+                if (lastSig != null && lastSig != ';' && lastSig != '{' && lastSig != '}') {
+                    append(';')
+                }
+                repeat(depth) { append("\n}") }
+            }
+        }
+    }
+
     internal fun needsModernUiPolish(html: String): Boolean {
         if (html.contains("data-oxy-ui-polish", ignoreCase = true)) return false
         if (!html.contains("<body", ignoreCase = true) && !html.contains("<button", ignoreCase = true)) return false
@@ -367,11 +469,16 @@ object OxyCodeStudioEngine {
             lowerCss.contains("backdrop-filter") ||
             lowerCss.contains(":root") ||
             hasDarkBgToken
-        if (hasModernDesignTokens) return false
+        val hasForegroundTextColor = Regex("""(?:^|[;{\s])color\s*:""").containsMatchIn(lowerCss)
+        val hasStyledInteractiveControls = !html.contains("<button", ignoreCase = true) || lowerCss.contains("button")
+        val isSubstantialStyledCss = styleMatches.length >= 220 && hasForegroundTextColor && hasStyledInteractiveControls
+        if (hasModernDesignTokens && isSubstantialStyledCss) return false
         val looksTextbookLegacy = lowerCss.contains("arial") ||
             lowerCss.contains("#f0f0f0") ||
             lowerCss.contains("#f4f4f4") ||
             lowerCss.contains("#eeeeee") ||
+            !hasForegroundTextColor ||
+            !hasStyledInteractiveControls ||
             styleMatches.length < 360
         return looksTextbookLegacy
     }
@@ -459,23 +566,44 @@ object OxyCodeStudioEngine {
 
         val hasInteractiveControls = visibleMarkup.contains("<button", ignoreCase = true) ||
             visibleMarkup.contains("<input", ignoreCase = true) ||
-            visibleMarkup.contains("<canvas", ignoreCase = true)
+            visibleMarkup.contains("<canvas", ignoreCase = true) ||
+            combinedJs.contains("createElement", ignoreCase = true) ||
+            combinedJs.contains(".innerHTML", ignoreCase = true)
         if (needsJs && !hasInteractiveControls) {
             defects.add("missing interactive UI controls (<button>, <input>, or <canvas>)")
         }
 
         // Specific verification for calculators (ensures ALL 0-9 digits + scientific ops if requested!)
         if (userPrompt.contains("calculator", ignoreCase = true)) {
+            val buildsKeypadDynamically = Regex(
+                """(?:createElement\s*\(\s*["']button["']|\.map\s*\(|innerHTML\s*\+?=)""",
+                RegexOption.IGNORE_CASE
+            ).containsMatchIn(combinedJs)
             val buttonCount = Regex("""<button\b""", RegexOption.IGNORE_CASE).findAll(html).count() +
                 Regex("""<input[^>]+type=["']button["']""", RegexOption.IGNORE_CASE).findAll(html).count()
-            if (buttonCount < 14) {
+            if (!buildsKeypadDynamically && buttonCount < 14) {
                 defects.add("calculator is missing required digit/operator buttons (found only $buttonCount)")
             }
-            val missingDigits = ('0'..'9').filter { d ->
-                !Regex(""">$d<|value=["']$d["']|data-v=["']$d["']|'$d'""", RegexOption.IGNORE_CASE).containsMatchIn(html)
+            val missingDigits = if (buildsKeypadDynamically) {
+                emptyList()
+            } else {
+                ('0'..'9').filter { d ->
+                    !Regex(""">$d<|value=["']$d["']|data-v=["']$d["']|['"]$d['"]""", RegexOption.IGNORE_CASE)
+                        .containsMatchIn(html)
+                }
             }
             if (missingDigits.isNotEmpty()) {
                 defects.add("calculator keypad is missing digits: ${missingDigits.joinToString(", ")}")
+            }
+            if (!buildsKeypadDynamically) {
+                val duplicateDigits = ('0'..'9').filter { d ->
+                    Regex("""<button\b[^>]*>\s*$d\s*</button>""", RegexOption.IGNORE_CASE)
+                        .findAll(html)
+                        .count() > 1
+                }
+                if (duplicateDigits.size >= 3) {
+                    defects.add("calculator repeats duplicate digit buttons (${duplicateDigits.joinToString(", ")})")
+                }
             }
             if (userPrompt.contains("scientific", ignoreCase = true)) {
                 val hasSciOps = Regex("""\b(?:sin|cos|tan|sqrt|log)\b""", RegexOption.IGNORE_CASE)
@@ -535,7 +663,7 @@ object OxyCodeStudioEngine {
     }
 
     fun extractFirstHtmlBlock(markdown: String): String? {
-        val regex = Regex("""```(?:html|htm)?[ \t]*\n([\s\S]*?)(?:```|$)""", RegexOption.IGNORE_CASE)
+        val regex = Regex("""```(?:html|htm)?(?:[ \t]+[^\r\n]*)?\r?\n([\s\S]*?)(?:```|$)""", RegexOption.IGNORE_CASE)
         for (m in regex.findAll(markdown)) {
             val code = m.groupValues[1].trim()
             if (code.contains("<html", ignoreCase = true) ||

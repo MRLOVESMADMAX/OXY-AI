@@ -117,6 +117,7 @@ import com.example.agent.ResearchBrowserPane
 import com.example.agent.ResearchBrowserState
 import com.example.agent.ResearchPageEntry
 import com.example.agent.ResearchPageStatus
+import com.example.core.inspectAppCheckStatus
 import com.example.ui.theme.OxyPalette
 import com.example.ui.theme.OxyTheme
 import kotlinx.coroutines.delay
@@ -674,7 +675,7 @@ fun ResearchBrowserSheet(
                         }
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Gemini Side Brain",
+                            text = "AI Research",
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = if (isSideBrainPane) palette.textPrimary else palette.textSecondary,
                             maxLines = 1,
@@ -1320,13 +1321,13 @@ fun ResearchBrowserSheet(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.AutoAwesome,
-                        contentDescription = "Analyze with Gemini Side Brain",
+                        contentDescription = "Analyze page with OXY AI",
                         tint = palette.geminiCyan,
                         modifier = Modifier.size(14.dp)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = "Gemini",
+                        text = "Analyze",
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = palette.textPrimary
                     )
@@ -1389,11 +1390,20 @@ private fun GeminiSideBrainPane(
     modifier: Modifier = Modifier
 ) {
     val palette = OxyTheme.palette
+    val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val sb = state.sideBrain
     var missionInput by remember(sb.activeGoal) { mutableStateOf(sb.activeGoal) }
     var forceWebBrowse by remember { mutableStateOf(true) }
     var copiedFeedback by remember { mutableStateOf(false) }
+    var copiedDebugToken by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copiedDebugToken) {
+        if (copiedDebugToken) {
+            delay(1500L)
+            copiedDebugToken = false
+        }
+    }
 
     LaunchedEffect(copiedFeedback) {
         if (copiedFeedback) {
@@ -1432,22 +1442,22 @@ private fun GeminiSideBrainPane(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.AutoAwesome,
-                        contentDescription = "Gemini Side Brain",
+                        contentDescription = "OXY AI Research",
                         tint = palette.geminiCyan,
                         modifier = Modifier.size(18.dp)
                     )
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Background Gemini Side Brain",
+                        text = "Background AI Research",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = palette.textPrimary
                     )
                     Text(
                         text = if (sideBrainEnabled) {
-                            "Auto-assists in background AI Browser via Firebase AI Logic"
+                            "Auto-assists in background inside the AI Research Browser"
                         } else {
-                            "Paused — running 100% local on-device only"
+                            "Paused — on-demand research only"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.textSecondary
@@ -1487,7 +1497,7 @@ private fun GeminiSideBrainPane(
                     Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
                         if (missionInput.isEmpty()) {
                             Text(
-                                text = "Ask Gemini Side Brain to research the web, build HTML/code, or verify facts in background…",
+                                text = "Ask OXY to research the web, build HTML/code, or verify facts in background…",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.textTertiary
                             )
@@ -1574,7 +1584,7 @@ private fun GeminiSideBrainPane(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Stop,
-                                contentDescription = "Stop Side Brain",
+                                contentDescription = "Stop AI Research",
                                 tint = palette.red,
                                 modifier = Modifier.size(16.dp)
                             )
@@ -1670,7 +1680,7 @@ private fun GeminiSideBrainPane(
             )
             if (sb.modelUsed.isNotBlank()) {
                 Text(
-                    text = sb.modelUsed,
+                    text = if (sb.modelUsed.contains("gemini", ignoreCase = true)) "OXY 4.1" else sb.modelUsed,
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.geminiCyan
                 )
@@ -1679,32 +1689,73 @@ private fun GeminiSideBrainPane(
 
         // Real Error Display (never hidden or mocked)
         if (!isOnline || !sb.errorMessage.isNullOrBlank()) {
+            val appCheckInfo = remember(sb.errorMessage) { inspectAppCheckStatus(context) }
+            val isAppCheckFailure = isOnline && (
+                sb.errorMessage?.contains("App Check", ignoreCase = true) == true ||
+                    sb.errorMessage?.contains("verification", ignoreCase = true) == true
+                )
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = palette.redContainer,
                 border = BorderStroke(1.dp, palette.red.copy(alpha = 0.4f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.padding(12.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.CloudOff,
-                        contentDescription = null,
-                        tint = palette.red,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        text = if (!isOnline) {
-                            "Offline — reconnect to run Gemini Side Brain."
-                        } else {
-                            sb.errorMessage.orEmpty()
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.textPrimary
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CloudOff,
+                            contentDescription = null,
+                            tint = palette.red,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (!isOnline) {
+                                "Offline — reconnect to run OXY Research."
+                            } else {
+                                sb.errorMessage.orEmpty()
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textPrimary
+                        )
+                    }
+                    if (isAppCheckFailure && appCheckInfo.isPhoneDebugWithoutHarnessToken) {
+                        Text(
+                            text = "This Debug APK was opened outside the preview harness. Install a signed Release APK or register this phone's debug token in Firebase App Check.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textSecondary
+                        )
+                        val debugUuid = appCheckInfo.persistedDebugToken
+                        if (!debugUuid.isNullOrBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(debugUuid))
+                                    copiedDebugToken = true
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, palette.borderSubtle),
+                                modifier = Modifier.testTag("copy_appcheck_debug_token_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (copiedDebugToken) Icons.Rounded.CheckCircle else Icons.Rounded.ContentCopy,
+                                    contentDescription = "Copy Debug Token",
+                                    tint = palette.geminiCyan,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (copiedDebugToken) "Debug Token Copied" else "Copy App Check Debug Token",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.textPrimary
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1771,7 +1822,7 @@ private fun GeminiSideBrainPane(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "Gemini Side Brain Output",
+                            text = "OXY Research Output",
                             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = palette.geminiCyan,
                             modifier = Modifier.weight(1f)

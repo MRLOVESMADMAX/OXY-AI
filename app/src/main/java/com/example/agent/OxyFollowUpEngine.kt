@@ -16,6 +16,12 @@ object OxyFollowUpEngine {
         toolMode: OxyToolMode,
         hasActiveProject: Boolean = false
     ): List<String> {
+        if (OxyDiffPatchEngine.isSimpleGreetingOrAck(prompt) ||
+            OxyGeminiSideBrain.isIdentityQuestion(prompt)
+        ) {
+            return emptyList()
+        }
+
         val lowerAnswer = answer.lowercase(Locale.ROOT)
         val lowerPrompt = prompt.lowercase(Locale.ROOT)
         val codeLang = Regex("```([a-zA-Z0-9_+#.-]+)").find(lowerAnswer)?.groupValues?.getOrNull(1).orEmpty()

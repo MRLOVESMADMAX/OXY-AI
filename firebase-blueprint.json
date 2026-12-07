@@ -76,6 +76,34 @@
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
       },
       "required": ["userId", "fact", "category", "enabled", "createdAt"]
+    },
+    "ServerAccessGrant": {
+      "title": "ServerAccessGrant",
+      "description": "Owner-managed Gmail allowlist record granting server creation access.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "description": "Lowercase Gmail address granted server creation access (5-120 chars)." },
+        "grantedBy": { "type": "string", "description": "Super-owner email (ffonlypro@gmail.com)." },
+        "note": { "type": "string", "description": "Optional owner note (0-120 chars)." },
+        "active": { "type": "boolean", "description": "Whether server creation access is active for this email." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp updated via FieldValue.serverTimestamp()." }
+      },
+      "required": ["email", "grantedBy", "note", "active", "createdAt", "updatedAt"]
+    },
+    "TokenUsageMetrics": {
+      "title": "TokenUsageMetrics",
+      "description": "Google-account synced token usage counters (Today, Week, Month, Lifetime) that persist across app reinstalls.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "lifetimeInputTokens": { "type": "integer", "description": "Total input tokens counted across all synced devices (>= 0)." },
+        "lifetimeOutputTokens": { "type": "integer", "description": "Total output tokens counted across all synced devices (>= 0)." },
+        "lifetimeTurns": { "type": "integer", "description": "Total AI generation turns counted across all synced devices (>= 0)." },
+        "dailyUsage": { "type": "string", "description": "Rolling 36-day serialized daily token counts (yyyy-MM-dd:in,out;..., max 4000 chars)." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "lifetimeInputTokens", "lifetimeOutputTokens", "lifetimeTurns", "dailyUsage", "updatedAt"]
     }
   },
   "firestore": {
@@ -98,6 +126,14 @@
     "/users/{userId}/memories/{memoryId}": {
       "schema": { "$ref": "#/entities/MemoryFact" },
       "description": "User's persistent agent memory facts."
+    },
+    "/users/{userId}/metrics/token_usage": {
+      "schema": { "$ref": "#/entities/TokenUsageMetrics" },
+      "description": "User's Gmail-synced token usage counters surviving app reinstalls."
+    },
+    "/serverAccessGrants/{emailId}": {
+      "schema": { "$ref": "#/entities/ServerAccessGrant" },
+      "description": "Owner-controlled Gmail allowlist for server creation permissions."
     }
   }
 }

@@ -13,6 +13,7 @@ import com.example.data.model.Conversation
 import com.example.data.model.MemoryFact
 import com.example.data.model.OxyToolMode
 import com.example.data.model.PromptTemplate
+import com.example.data.model.TokenUsageSnapshot
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
@@ -694,6 +695,117 @@ class OxyFirestoreRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // --- CLOUD-SYNCED TOKEN USAGE METRICS (GMAIL / GOOGLE ACCOUNT) ---
+
+    override fun observeCloudTokenUsage(): Flow<TokenUsageSnapshot?> = flow {
+        val uid = requireUserId()
+        val path = "users/$uid/metrics/token_usage"
+        emitAll(
+            userDoc(uid)
+                .collection("metrics")
+                .document("token_usage")
+                .snapshots()
+                .map { snapshot ->
+                    if (!snapshot.exists()) {
+                        null
+                    } else {
+                        val rawIn = (snapshot.get("lifetimeInputTokens") as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
+                        val rawOut = (snapshot.get("lifetimeOutputTokens") as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
+                        val rawTurns = (snapshot.get("lifetimeTurns") as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
+                        val daily = snapshot.getString("dailyUsage").orEmpty().take(4000)
+                        TokenUsageSnapshot(
+                            userId = uid,
+                            lifetimeInputTokens = rawIn,
+                            lifetimeOutputTokens = rawOut,
+                            lifetimeTurns = rawTurns,
+                            dailyUsage = daily,
+                            updatedAt = snapshot.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        )
+                    }
+                }
+                .catch { error -> handleStreamError(error, uid, path) }
+        )
+    }
+
+    override suspend fun syncTokenUsageSnapshot(snapshot: TokenUsageSnapshot): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/metrics/token_usage"
+        return try {
+            val uid = requireUserId()
+            val docRef = userDoc(uid).collection("metrics").document("token_usage")
+            docPath = docRef.path
+            val payload = mapOf(
+                "userId" to uid,
+                "lifetimeInputTokens" to snapshot.lifetimeInputTokens.coerceAtLeast(0L),
+                "lifetimeOutputTokens" to snapshot.lifetimeOutputTokens.coerceAtLeast(0L),
+                "lifetimeTurns" to snapshot.lifetimeTurns.coerceAtLeast(0L),
+                "dailyUsage" to snapshot.dailyUsage.take(4000),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            docRef.set(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun recordCloudTokenUsageDelta(
+        inputTokens: Int,
+        outputTokens: Int,
+        todayDateKey: String
+    ): Result<TokenUsageSnapshot?> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/metrics/token_usage"
+        val safeIn = inputTokens.coerceAtLeast(0).toLong()
+        val safeOut = outputTokens.coerceAtLeast(0).toLong()
+        if (safeIn == 0L && safeOut == 0L) return Result.success(null)
+        return try {
+            val uid = requireUserId()
+            val docRef = userDoc(uid).collection("metrics").document("token_usage")
+            docPath = docRef.path
+            val updatedSnapshot = db.runTransaction { tx ->
+                val snap = tx.get(docRef)
+                val prevIn = if (snap.exists()) (snap.get("lifetimeInputTokens") as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L else 0L
+                val prevOut = if (snap.exists()) (snap.get("lifetimeOutputTokens") as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L else 0L
+                val prevTurns = if (snap.exists()) (snap.get("lifetimeTurns") as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L else 0L
+                val prevDailyRaw = if (snap.exists()) snap.getString("dailyUsage").orEmpty() else ""
+
+                val dailyMap = OxySettingsRepository.parseDailyUsageString(prevDailyRaw).toMutableMap()
+                val prevDay = dailyMap[todayDateKey] ?: (0L to 0L)
+                dailyMap[todayDateKey] = (prevDay.first + safeIn) to (prevDay.second + safeOut)
+                val nextDailyRaw = OxySettingsRepository.serializeDailyUsageMap(dailyMap, todayDateKey).take(4000)
+
+                val nextIn = prevIn + safeIn
+                val nextOut = prevOut + safeOut
+                val nextTurns = prevTurns + 1L
+
+                val payload = mapOf(
+                    "userId" to uid,
+                    "lifetimeInputTokens" to nextIn,
+                    "lifetimeOutputTokens" to nextOut,
+                    "lifetimeTurns" to nextTurns,
+                    "dailyUsage" to nextDailyRaw,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                tx.set(docRef, payload)
+                TokenUsageSnapshot(
+                    userId = uid,
+                    lifetimeInputTokens = nextIn,
+                    lifetimeOutputTokens = nextOut,
+                    lifetimeTurns = nextTurns,
+                    dailyUsage = nextDailyRaw
+                )
+            }.await()
+            Result.success(updatedSnapshot)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docPath)
             Result.failure(e)
         }
     }

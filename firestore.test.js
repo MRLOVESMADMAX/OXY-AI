@@ -375,4 +375,180 @@ test("Owner can save assistant messages with branches and activeBranchIndex (Kot
   );
 });
 
+test("ServerAccessGrants: only ffonlypro@gmail.com can manage grants; users can only check their own verified email", async () => {
+  const ownerDb = testEnv
+    .authenticatedContext("owner_uid", { email: "ffonlypro@gmail.com", email_verified: true })
+    .firestore();
+  const friendDb = testEnv
+    .authenticatedContext("friend_uid", { email: "friend@gmail.com", email_verified: true })
+    .firestore();
+  const unverifiedFriendDb = testEnv
+    .authenticatedContext("unverified_uid", { email: "friend@gmail.com", email_verified: false })
+    .firestore();
+  const strangerDb = testEnv
+    .authenticatedContext("stranger_uid", { email: "stranger@gmail.com", email_verified: true })
+    .firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+
+  const created = new Date(Date.now() - 5000);
+  const updated = new Date(Date.now() - 1000);
+
+  // Unauthenticated and non-owner users CANNOT create, list, or delete server access grants
+  await assertFails(unauthDb.collection("serverAccessGrants").get());
+  await assertFails(strangerDb.collection("serverAccessGrants").get());
+  await assertFails(
+    strangerDb.doc("serverAccessGrants/stranger@gmail.com").set({
+      email: "stranger@gmail.com",
+      grantedBy: "ffonlypro@gmail.com",
+      note: "Self-escalation attempt",
+      active: true,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // Super-owner ffonlypro@gmail.com CAN grant, list, update, and revoke server creation access
+  await assertSucceeds(
+    ownerDb.doc("serverAccessGrants/friend@gmail.com").set({
+      email: "friend@gmail.com",
+      grantedBy: "ffonlypro@gmail.com",
+      note: "Co-host phone",
+      active: true,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+  await assertSucceeds(ownerDb.collection("serverAccessGrants").orderBy("updatedAt", "desc").get());
+  await assertSucceeds(
+    ownerDb.doc("serverAccessGrants/friend@gmail.com").update({
+      note: "Updated host",
+      active: true,
+      updatedAt: updated,
+    })
+  );
+
+  // Verified friend CAN check their own grant doc, but CANNOT list others or read stranger's doc
+  await assertSucceeds(friendDb.doc("serverAccessGrants/friend@gmail.com").get());
+  await assertFails(friendDb.collection("serverAccessGrants").get());
+  await assertFails(strangerDb.doc("serverAccessGrants/friend@gmail.com").get());
+  await assertFails(unverifiedFriendDb.doc("serverAccessGrants/friend@gmail.com").get());
+
+  // Non-owner CANNOT update or revoke grants
+  await assertFails(
+    friendDb.doc("serverAccessGrants/friend@gmail.com").update({
+      note: "Tampered",
+      updatedAt: updated,
+    })
+  );
+  await assertFails(friendDb.doc("serverAccessGrants/friend@gmail.com").delete());
+
+  // Super-owner CAN revoke grant
+  await assertSucceeds(ownerDb.doc("serverAccessGrants/friend@gmail.com").delete());
+});
+
+test("TokenUsageMetrics: owner can sync & reset token counters; unauthenticated and cross-user access blocked", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const past = new Date(Date.now() - 2000);
+
+  // Unauthenticated blocked
+  await assertFails(unauthDb.doc(`users/${ALICE_UID}/metrics/token_usage`).get());
+  await assertFails(
+    unauthDb.doc(`users/${ALICE_UID}/metrics/token_usage`).set({
+      userId: ALICE_UID,
+      lifetimeInputTokens: 100,
+      lifetimeOutputTokens: 250,
+      lifetimeTurns: 3,
+      dailyUsage: "2026-12-06:100,250",
+      updatedAt: past,
+    })
+  );
+
+  // Owner create (exact Kotlin payload)
+  await assertSucceeds(
+    aliceDb.doc(`users/${ALICE_UID}/metrics/token_usage`).set({
+      userId: ALICE_UID,
+      lifetimeInputTokens: 1200,
+      lifetimeOutputTokens: 3400,
+      lifetimeTurns: 8,
+      dailyUsage: "2026-12-06:1200,3400",
+      updatedAt: past,
+    })
+  );
+
+  // Owner read & overwrite/update sync
+  await assertSucceeds(aliceDb.doc(`users/${ALICE_UID}/metrics/token_usage`).get());
+  await assertSucceeds(
+    aliceDb.doc(`users/${ALICE_UID}/metrics/token_usage`).set({
+      userId: ALICE_UID,
+      lifetimeInputTokens: 1500,
+      lifetimeOutputTokens: 4200,
+      lifetimeTurns: 9,
+      dailyUsage: "2026-12-06:1500,4200",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Owner reset to zero
+  await assertSucceeds(
+    aliceDb.doc(`users/${ALICE_UID}/metrics/token_usage`).set({
+      userId: ALICE_UID,
+      lifetimeInputTokens: 0,
+      lifetimeOutputTokens: 0,
+      lifetimeTurns: 0,
+      dailyUsage: "",
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Reject negative tokens or future timestamp or unexpected fields
+  await assertFails(
+    aliceDb.doc(`users/${ALICE_UID}/metrics/token_usage`).set({
+      userId: ALICE_UID,
+      lifetimeInputTokens: -5,
+      lifetimeOutputTokens: 0,
+      lifetimeTurns: 0,
+      dailyUsage: "",
+      updatedAt: past,
+    })
+  );
+  await assertFails(
+    aliceDb.doc(`users/${ALICE_UID}/metrics/token_usage`).set({
+      userId: ALICE_UID,
+      lifetimeInputTokens: 10,
+      lifetimeOutputTokens: 10,
+      lifetimeTurns: 1,
+      dailyUsage: "",
+      updatedAt: new Date(Date.now() + 60000),
+    })
+  );
+  await assertFails(
+    aliceDb.doc(`users/${ALICE_UID}/metrics/token_usage`).set({
+      userId: ALICE_UID,
+      lifetimeInputTokens: 10,
+      lifetimeOutputTokens: 10,
+      lifetimeTurns: 1,
+      dailyUsage: "",
+      extraField: "hack",
+      updatedAt: past,
+    })
+  );
+
+  // Cross-user isolation: Bob cannot read, write, or delete Alice's token usage
+  await assertFails(bobDb.doc(`users/${ALICE_UID}/metrics/token_usage`).get());
+  await assertFails(
+    bobDb.doc(`users/${ALICE_UID}/metrics/token_usage`).set({
+      userId: ALICE_UID,
+      lifetimeInputTokens: 999999,
+      lifetimeOutputTokens: 999999,
+      lifetimeTurns: 999,
+      dailyUsage: "",
+      updatedAt: past,
+    })
+  );
+  await assertFails(bobDb.doc(`users/${ALICE_UID}/metrics/token_usage`).delete());
+});
+
+
 

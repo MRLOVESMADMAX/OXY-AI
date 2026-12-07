@@ -102,6 +102,10 @@ import com.example.ui.theme.OxyTheme
 import com.example.viewmodel.RemotePairUiState
 import java.text.SimpleDateFormat
 import java.util.Date
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Terminal
+import com.example.viewmodel.AutoEndpointSetupState
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -109,12 +113,18 @@ import java.util.Locale
 fun OxyApiHubScreen(
     settings: OxySettings,
     serverState: OxyApiServerState,
+    autoSetupState: AutoEndpointSetupState = AutoEndpointSetupState(),
     remotePairState: RemotePairUiState,
     remotePingResult: OxyServerPingResult?,
     isPingingRemote: Boolean,
     remoteHostModels: List<OxyRemoteModelInfo>,
     isSwitchingRemoteModel: Boolean,
     hasLocalOfflineModel: Boolean,
+    isSuperOwner: Boolean = false,
+    onAutoSetupEndpoint: () -> Unit = {},
+    onSaveAndVerifyPublicUrl: (String) -> Unit = {},
+    onClearPublicUrl: () -> Unit = {},
+    onOpenOwnerTerminal: () -> Unit = {},
     onBack: () -> Unit,
     onRefreshNetwork: () -> Unit,
     onOpenModelPicker: () -> Unit,
@@ -143,6 +153,9 @@ fun OxyApiHubScreen(
     var selectedTab by rememberSaveable {
         mutableIntStateOf(if (settings.remoteApiEnabled && !serverState.isRunning) 1 else 0)
     }
+    val effectiveShareEndpoint = settings.apiPublicEndpointUrl
+        .takeIf { it.isNotBlank() }
+        ?: serverState.endpointUrl
 
     LaunchedEffect(selectedTab, settings.remoteApiBaseUrl) {
         if (selectedTab == 1 && settings.remoteApiBaseUrl.isNotBlank()) {
@@ -177,6 +190,18 @@ fun OxyApiHubScreen(
                         )
                     },
                     actions = {
+                        if (isSuperOwner) {
+                            IconButton(
+                                onClick = onOpenOwnerTerminal,
+                                modifier = Modifier.testTag("api_hub_owner_terminal_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Terminal,
+                                    contentDescription = "Open Owner Terminal",
+                                    tint = palette.accentCta
+                                )
+                            }
+                        }
                         IconButton(
                             onClick = {
                                 onRefreshNetwork()
@@ -222,6 +247,26 @@ fun OxyApiHubScreen(
 
                 if (selectedTab == 0) {
                     item {
+                        AutoHttpsEndpointCard(
+                            activePort = settings.apiServerPort,
+                            publicUrl = settings.apiPublicEndpointUrl,
+                            autoSetupState = autoSetupState,
+                            palette = palette,
+                            onAutoSetup = onAutoSetupEndpoint,
+                            onPasteAndVerify = {
+                                val clip = clipboard.getText()?.text.orEmpty()
+                                onSaveAndVerifyPublicUrl(clip)
+                            },
+                            onSaveAndVerifyManual = onSaveAndVerifyPublicUrl,
+                            onClearPublicUrl = onClearPublicUrl,
+                            onCopyTunnelCommand = { cmd ->
+                                clipboard.setText(AnnotatedString(cmd))
+                                onShowMessage("Copied auto Cloudflare Tunnel command")
+                            }
+                        )
+                    }
+
+                    item {
                         HostServerStatusCard(
                             settings = settings,
                             serverState = serverState,
@@ -230,7 +275,7 @@ fun OxyApiHubScreen(
                             onToggleServer = onToggleServer,
                             onOpenModelPicker = onOpenModelPicker,
                             onCopyEndpoint = {
-                                clipboard.setText(AnnotatedString(serverState.endpointUrl))
+                                clipboard.setText(AnnotatedString(effectiveShareEndpoint))
                                 onShowMessage("Copied server URL")
                             }
                         )
@@ -238,7 +283,7 @@ fun OxyApiHubScreen(
 
                     item {
                         HostApiKeyAndSyncCard(
-                            endpointUrl = serverState.endpointUrl,
+                            endpointUrl = effectiveShareEndpoint,
                             apiKey = settings.apiServerKey.ifBlank { serverState.apiKey },
                             palette = palette,
                             onCopyKey = { key ->
@@ -247,7 +292,13 @@ fun OxyApiHubScreen(
                             },
                             onCopySyncCode = { syncCode ->
                                 clipboard.setText(AnnotatedString(syncCode))
-                                onShowMessage("Copied Sync Code — paste on your other device")
+                                onShowMessage(
+                                    if (effectiveShareEndpoint.startsWith("https://", ignoreCase = true)) {
+                                        "Copied HTTPS Sync Code — works from any network!"
+                                    } else {
+                                        "Copied Sync Code — paste on your other device"
+                                    }
+                                )
                             },
                             onRegenerateKey = onRegenerateKey
                         )
@@ -281,7 +332,7 @@ fun OxyApiHubScreen(
 
                     item {
                         OpenAiEndpointReferenceCard(
-                            endpointUrl = serverState.endpointUrl,
+                            endpointUrl = effectiveShareEndpoint,
                             modelName = settings.localModelDisplayName,
                             palette = palette,
                             onCopySnippet = { snippet ->
@@ -1585,7 +1636,7 @@ private fun ConnectRemoteDeviceCard(
                     }
                 },
                 label = { Text("Host URL or Sync Code") },
-                placeholder = { Text("http://192.168.1.42:8787") },
+                placeholder = { Text("https://your-tunnel.trycloudflare.com") },
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = palette.textPrimary,
@@ -1843,3 +1894,242 @@ fun OxyDeviceApprovalDialog(
         modifier = Modifier.testTag("device_sync_approval_dialog")
     )
 }
+
+@Composable
+private fun AutoHttpsEndpointCard(
+    activePort: Int,
+    publicUrl: String,
+    autoSetupState: AutoEndpointSetupState,
+    palette: OxyPalette,
+    onAutoSetup: () -> Unit,
+    onPasteAndVerify: () -> Unit,
+    onSaveAndVerifyManual: (String) -> Unit,
+    onClearPublicUrl: () -> Unit,
+    onCopyTunnelCommand: (String) -> Unit
+) {
+    var manualUrlInput by rememberSaveable(publicUrl) { mutableStateOf(publicUrl) }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = palette.surface,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (autoSetupState.publicHealthy) palette.green.copy(alpha = 0.55f) else palette.accentCta.copy(alpha = 0.4f)
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(16.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            if (autoSetupState.publicHealthy) palette.green.copy(alpha = 0.16f)
+                            else palette.accentCta.copy(alpha = 0.15f)
+                        )
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Public,
+                        contentDescription = null,
+                        tint = if (autoSetupState.publicHealthy) palette.green else palette.accentCta,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "1-Tap Automatic HTTPS Endpoint",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = palette.textPrimary
+                    )
+                    Text(
+                        text = "Auto-starts port $activePort, checks health & launches Cloudflare Tunnel at low CPU priority",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary
+                    )
+                }
+            }
+
+            Button(
+                onClick = onAutoSetup,
+                enabled = !autoSetupState.isRunning,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = palette.accentCta,
+                    contentColor = palette.onAccentCta
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("auto_setup_https_endpoint_button")
+            ) {
+                if (autoSetupState.isRunning) {
+                    CircularProgressIndicator(
+                        strokeWidth = 2.dp,
+                        color = palette.onAccentCta,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = autoSetupState.stepLabel.ifBlank { "Setting up endpoint…" },
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Auto-Setup Endpoint & Tunnel",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                    )
+                }
+            }
+
+            if (autoSetupState.localHealthy || autoSetupState.publicHealthy) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (autoSetupState.localHealthy) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = palette.green.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, palette.green.copy(alpha = 0.4f))
+                        ) {
+                            Text(
+                                text = "Local :$activePort OK (${autoSetupState.localLatencyMs}ms)",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                color = palette.green,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    if (autoSetupState.publicHealthy) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = palette.green.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, palette.green.copy(alpha = 0.4f))
+                        ) {
+                            Text(
+                                text = "HTTPS Live (${autoSetupState.publicLatencyMs}ms)",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                color = palette.green,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (!autoSetupState.statusMessage.isNullOrBlank()) {
+                Text(
+                    text = autoSetupState.statusMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (autoSetupState.isError) palette.red else palette.textSecondary
+                )
+            }
+
+            HorizontalDivider(color = palette.borderSubtle, thickness = 0.75.dp)
+
+            OutlinedTextField(
+                value = manualUrlInput,
+                onValueChange = { manualUrlInput = it },
+                label = { Text("Public HTTPS Tunnel URL") },
+                placeholder = { Text("https://your-tunnel.trycloudflare.com") },
+                singleLine = true,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = palette.textPrimary,
+                    unfocusedTextColor = palette.textPrimary,
+                    focusedBorderColor = palette.accentCta,
+                    unfocusedBorderColor = palette.borderSubtle
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("public_https_url_input")
+            )
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                OutlinedButton(
+                    enabled = !autoSetupState.isVerifyingPublic,
+                    onClick = onPasteAndVerify,
+                    border = BorderStroke(1.dp, palette.accentCta.copy(alpha = 0.55f)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("paste_verify_https_button")
+                ) {
+                    Text(
+                        text = if (autoSetupState.isVerifyingPublic) "Verifying…" else "Paste & Verify HTTPS",
+                        color = palette.accentCta,
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                if (manualUrlInput.isNotBlank() && manualUrlInput != publicUrl) {
+                    Button(
+                        enabled = !autoSetupState.isVerifyingPublic,
+                        onClick = { onSaveAndVerifyManual(manualUrlInput) },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.green,
+                            contentColor = androidx.compose.ui.graphics.Color.White
+                        ),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("save_verify_https_button")
+                    ) {
+                        Text("Verify", fontWeight = FontWeight.SemiBold)
+                    }
+                } else if (publicUrl.isNotBlank()) {
+                    TextButton(
+                        onClick = {
+                            manualUrlInput = ""
+                            onClearPublicUrl()
+                        },
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("clear_public_https_button")
+                    ) {
+                        Text("Reset", color = palette.textSecondary)
+                    }
+                }
+            }
+
+            if (autoSetupState.termuxCommand.isNotBlank()) {
+                TextButton(
+                    onClick = { onCopyTunnelCommand(autoSetupState.termuxCommand) },
+                    modifier = Modifier.testTag("copy_auto_tunnel_cmd_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = null,
+                        tint = palette.textSecondary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Copy Termux auto-tunnel command again", color = palette.textSecondary)
+                }
+            }
+        }
+    }
+}
+
+

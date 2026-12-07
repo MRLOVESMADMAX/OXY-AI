@@ -16,6 +16,24 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isVerifiedGoogleEmail() {
+      return isSignedIn() &&
+             request.auth.token.email is string &&
+             request.auth.token.email_verified == true;
+    }
+
+    function isSuperOwner() {
+      return isVerifiedGoogleEmail() &&
+             request.auth.token.email.lower() == 'ffonlypro@gmail.com';
+    }
+
+    function isValidEmailDocId(emailId) {
+      return emailId is string &&
+             emailId.size() >= 5 &&
+             emailId.size() <= 120 &&
+             emailId.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$');
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -87,6 +105,24 @@ service cloud.firestore {
              data.category is string && data.category.size() >= 1 && data.category.size() <= 40 &&
              data.enabled is bool &&
              data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidServerAccessGrant(data, emailId) {
+      return data.email is string && data.email == emailId &&
+             data.grantedBy is string && data.grantedBy == 'ffonlypro@gmail.com' &&
+             data.note is string && data.note.size() <= 120 &&
+             data.active is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidTokenUsage(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.lifetimeInputTokens is int && data.lifetimeInputTokens >= 0 &&
+             data.lifetimeOutputTokens is int && data.lifetimeOutputTokens >= 0 &&
+             data.lifetimeTurns is int && data.lifetimeTurns >= 0 &&
+             data.dailyUsage is string && data.dailyUsage.size() <= 4000 &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
     // User-scoped Conversations
@@ -185,6 +221,44 @@ service cloud.firestore {
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['fact', 'category', 'enabled']);
+    }
+
+    // User-scoped Cloud-Synced Token Usage Counters (persists across reinstalls via Google Sign-In)
+    match /users/{userId}/metrics/token_usage {
+      allow get, delete: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       incoming().keys().hasAll(['userId', 'lifetimeInputTokens', 'lifetimeOutputTokens', 'lifetimeTurns', 'dailyUsage', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'lifetimeInputTokens', 'lifetimeOutputTokens', 'lifetimeTurns', 'dailyUsage', 'updatedAt']) &&
+                       isValidTokenUsage(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidTokenUsage(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['lifetimeInputTokens', 'lifetimeOutputTokens', 'lifetimeTurns', 'dailyUsage', 'updatedAt']);
+    }
+
+    // Super-owner controlled Gmail allowlist for Server Creation / Hosting access
+    match /serverAccessGrants/{emailId} {
+      allow get: if isValidEmailDocId(emailId) &&
+                    (isSuperOwner() || (isVerifiedGoogleEmail() && request.auth.token.email.lower() == emailId));
+      allow list: if isSuperOwner();
+
+      allow create: if isSuperOwner() &&
+                       isValidEmailDocId(emailId) &&
+                       incoming().keys().hasAll(['email', 'grantedBy', 'note', 'active', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['email', 'grantedBy', 'note', 'active', 'createdAt', 'updatedAt']) &&
+                       isValidServerAccessGrant(incoming(), emailId);
+
+      allow update: if isSuperOwner() &&
+                       isValidEmailDocId(emailId) &&
+                       isValidServerAccessGrant(incoming(), emailId) &&
+                       incoming().email == existing().email &&
+                       incoming().grantedBy == existing().grantedBy &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['note', 'active', 'updatedAt']);
+
+      allow delete: if isSuperOwner() && isValidEmailDocId(emailId);
     }
   }
 }

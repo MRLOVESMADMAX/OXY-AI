@@ -324,23 +324,27 @@ fun ArtifactsCanvasSheet(
                         modifier = Modifier.size(20.dp)
                     )
                     Column {
+                        val artifactTitle = remember(canvas.language, canvas.editedCode) {
+                            extractArtifactTitle(canvas.language, null, canvas.editedCode)
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = "Canvas • ${canvas.language.uppercase(Locale.US)}",
+                                text = artifactTitle,
                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                 color = palette.textPrimary,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
                             )
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
                                 color = palette.surfaceHigh
                             ) {
                                 Text(
-                                    text = "v${canvas.version}",
+                                    text = "${canvas.language.uppercase(Locale.US)} v${canvas.version}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = palette.green,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -522,6 +526,7 @@ fun ArtifactsCanvasSheet(
                                             if (OxyWebViewRuntime.preferSoftwareLayer) View.LAYER_TYPE_SOFTWARE else View.LAYER_TYPE_HARDWARE,
                                             null
                                         )
+                                        setBackgroundColor(android.graphics.Color.parseColor("#090D16"))
                                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                             setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                                             settings.safeBrowsingEnabled = false
@@ -574,7 +579,7 @@ fun ArtifactsCanvasSheet(
                                 },
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .background(Color.White)
+                                    .background(Color(0xFF090D16))
                             )
                         }
                     }

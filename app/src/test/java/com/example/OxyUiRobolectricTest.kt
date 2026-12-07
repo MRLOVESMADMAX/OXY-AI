@@ -7,6 +7,9 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import com.example.agent.ResearchBrowserState
 import com.example.agent.ResearchPageEntry
 import com.example.agent.ResearchPageStatus
@@ -20,6 +23,7 @@ import com.example.data.model.OxyThemeMode
 import com.example.data.model.OxyToolMode
 import com.example.ui.auth.AuthScreen
 import com.example.ui.components.ResearchBrowserSheet
+import com.example.ui.components.RichMarkdownContent
 import com.example.ui.screens.AgentChatScreen
 import com.example.ui.screens.EngineSettingsScreen
 import com.example.ui.screens.ModelPickerScreen
@@ -378,6 +382,42 @@ class OxyUiRobolectricTest {
         assertEquals("https://developer.android.com/compose", summarizedUrl)
         assertEquals("https://developer.android.com/compose", askedUrl)
         assertTrue(dismissed)
+    }
+
+    @Test
+    fun streamingHtmlCodeBlockAutoCollapsesIntoArtifactCardOnceSubstantial() {
+        var markdownState by mutableStateOf("```html\n<!DOCTYPE html>")
+
+        composeTestRule.setContent {
+            OxyTheme {
+                RichMarkdownContent(
+                    markdown = markdownState,
+                    onCopyCode = {},
+                    onShareCode = {},
+                    onPreviewHtml = {},
+                    isStreaming = true
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("<!DOCTYPE html>").assertIsDisplayed()
+
+        // Stream 7+ lines -> must auto-collapse inline code into sleek Claude-style Artifact Hero Card
+        markdownState = """
+            ```html
+            <!DOCTYPE html>
+            <html>
+            <head><title>OXY Calculator</title></head>
+            <body>
+            <div id="display">0</div>
+            <button>7</button>
+            </body>
+            </html>
+        """.trimIndent()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("OXY Calculator").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("toggle_code_button_0").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Code").assertIsDisplayed()
     }
 }
 

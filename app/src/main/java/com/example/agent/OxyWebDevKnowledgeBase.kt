@@ -174,16 +174,16 @@ object OxyWebDevKnowledgeBase {
             when {
                 isScientificCalc -> {
                     append(
-                        "Build a vertical centered card with (1) DEG/RAD toggle, (2) expression + big right-aligned result display='0', " +
-                            "(3) 5-column keypad with sin, cos, tan, log, ln, √, x², ^, (, ), π, AC, ⌫, ÷, ×, −, +, ., = and ALL digits 0-9. " +
-                            "JS: click delegation, map sin/cos/tan/log/ln/√/π/^, evaluate safely in try/catch."
+                        "Build a compact centered card with ONLY (1) DEG/RAD toggle, (2) expression + big right-aligned result display='0', " +
+                            "(3) 5-column keypad containing sin, cos, tan, log, ln, √, x², ^, (, ), π, AC, ⌫, ÷, ×, −, +, ., = and digits 0-9 ONCE each in clean rows. " +
+                            "Output ONLY the calculator card and JS; render each digit button once with no repeated rows. JS: single click listener + safe try/catch evaluation."
                     )
                 }
                 isCalculator -> {
                     append(
-                        "Build a vertical centered card with (1) full-width display='0' ABOVE keypad, " +
-                            "(2) 4-column CSS grid keypad with AC, ⌫, %, ÷, 7, 8, 9, ×, 4, 5, 6, −, 1, 2, 3, +, 0 (span 2), ., = (ALL 0-9 digits). " +
-                            "JS: single click delegation + try/catch evaluation + keyboard support."
+                        "Build a compact centered card with ONLY (1) display='0' ABOVE keypad, " +
+                            "(2) 4-column grid keypad with AC, ⌫, %, ÷, 7, 8, 9, ×, 4, 5, 6, −, 1, 2, 3, +, 0 (span 2), ., = (each digit 0-9 ONCE). " +
+                            "Output ONLY the calculator card and JS; render each digit button once with no repeated rows. JS: single click delegation + try/catch + keyboard support."
                     )
                 }
                 lower.contains("timer") || lower.contains("pomodoro") || lower.contains("stopwatch") -> {

@@ -12,6 +12,8 @@ import com.example.data.model.OxyToolMode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -40,7 +42,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 private const val API_SERVER_TAG = "OxyApiServer"
-private const val MAX_REQUEST_BODY_BYTES = 256 * 1024
+private const val MAX_REQUEST_BODY_BYTES = 1024 * 1024
 private const val MAX_HEADERS = 64
 private const val PAIR_APPROVAL_TIMEOUT_MS = 60_000L
 private const val AUTH_RATE_LIMIT_WINDOW_MS = 60_000L
@@ -175,6 +177,9 @@ object OxyApiServerRuntime {
         return url to key
     }
 
+    private val SAFE_CLIENT_IP_REGEX = Regex("^[0-9a-fA-F:.]{3,45}$")
+    private val IPV4_HOST_REGEX = Regex("^\\d{1,3}(?:\\.\\d{1,3}){3}$")
+
     fun normalizeBaseUrl(rawUrl: String): String {
         val cleaned = rawUrl.trim().trimEnd('/')
         if (cleaned.isEmpty()) return ""
@@ -187,7 +192,37 @@ object OxyApiServerRuntime {
         if (cleaned.contains("://") || Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:(?!\\d+$)").containsMatchIn(cleaned)) {
             return ""
         }
-        return "http://$cleaned"
+        val hostPart = cleaned.substringBefore('/').lowercase(Locale.US)
+        val isLocalOrExplicitPort = hostPart.contains(':') ||
+            hostPart == "localhost" ||
+            hostPart.endsWith(".local") ||
+            IPV4_HOST_REGEX.matches(hostPart)
+        return if (isLocalOrExplicitPort) "http://$cleaned" else "https://$cleaned"
+    }
+
+    internal fun isLoopbackAddress(ip: String): Boolean {
+        val trimmed = ip.trim().lowercase(Locale.US)
+        return trimmed == "127.0.0.1" ||
+            trimmed.startsWith("127.") ||
+            trimmed == "::1" ||
+            trimmed == "0:0:0:0:0:0:0:1"
+    }
+
+    /**
+     * Resolves the real client IP when traffic arrives through a local reverse proxy
+     * (such as Termux `cloudflared` connecting to 127.0.0.1:8000). Forwarded headers are
+     * ONLY trusted when the TCP socket peer itself is loopback, preventing IP spoofing on LAN.
+     */
+    internal fun resolveClientIp(socketIp: String, headers: Map<String, String>): String {
+        if (!isLoopbackAddress(socketIp)) return socketIp
+        val cfIp = headers["cf-connecting-ip"]?.trim().orEmpty()
+        if (SAFE_CLIENT_IP_REGEX.matches(cfIp)) return cfIp
+        val xffFirst = headers["x-forwarded-for"]
+            ?.substringBefore(',')
+            ?.trim()
+            .orEmpty()
+        if (SAFE_CLIENT_IP_REGEX.matches(xffFirst)) return xffFirst
+        return socketIp
     }
 
     fun isValidServerUrl(rawUrl: String): Boolean {
@@ -597,13 +632,15 @@ object OxyApiServerRuntime {
     }
 
     private suspend fun handleClientSocket(socket: Socket) {
-        val remoteIp = socket.inetAddress?.hostAddress ?: "unknown"
+        val socketIp = socket.inetAddress?.hostAddress ?: "unknown"
         val reqStartMs = System.currentTimeMillis()
         socket.use { sock ->
             sock.soTimeout = 15_000
+            runCatching { sock.tcpNoDelay = true }
             val input = BufferedInputStream(sock.getInputStream())
-            val output = BufferedOutputStream(sock.getOutputStream())
-            val req = readHttpRequest(input) ?: return
+            val output = BufferedOutputStream(sock.getOutputStream(), 8192)
+            val req = readHttpRequest(input, output) ?: return
+            val remoteIp = resolveClientIp(socketIp, req.headers)
             val path = req.path.substringBefore('?')
             val clientName = req.headers["x-oxy-device-name"].orEmpty().trim().ifBlank { "API Client" }.take(36)
 
@@ -868,7 +905,7 @@ object OxyApiServerRuntime {
             val content = item.optString("content", "").trim()
             if (content.isBlank()) continue
             when (role) {
-                "system" -> customSystemParts.add(content.take(1200))
+                "system" -> customSystemParts.add(content.take(4000))
                 "user" -> {
                     if (latestUserPrompt.isNotBlank()) {
                         history.add(ChatMessage(id = "h_$i", role = "user", content = latestUserPrompt))
@@ -893,7 +930,7 @@ object OxyApiServerRuntime {
             bodyJson.optDouble("temperature", -1.0).toFloat().takeIf { it in 0.0f..1.5f }
         } else null
         val customMaxTokens = if (bodyJson.has("max_tokens") && !bodyJson.isNull("max_tokens")) {
-            bodyJson.optInt("max_tokens", -1).takeIf { it in 64..16384 }
+            bodyJson.optInt("max_tokens", -1).takeIf { it in 64..65536 }
         } else null
 
         val ctx = hostAppContext
@@ -920,7 +957,7 @@ object OxyApiServerRuntime {
         val effectivePersona = if (customSystemParts.isNotEmpty()) {
             OxyBuiltInDefaults.builtInPersonas.first().copy(
                 id = "api_custom_persona",
-                systemPrompt = customSystemParts.joinToString("\n").take(1600)
+                systemPrompt = customSystemParts.joinToString("\n").take(6000)
             )
         } else {
             OxyBuiltInDefaults.builtInPersonas.first()
@@ -954,7 +991,8 @@ object OxyApiServerRuntime {
                     val headers = buildString {
                         append("HTTP/1.1 200 OK\r\n")
                         append("Content-Type: text/event-stream; charset=utf-8\r\n")
-                        append("Cache-Control: no-cache\r\n")
+                        append("Cache-Control: no-cache, no-transform\r\n")
+                        append("X-Accel-Buffering: no\r\n")
                         append("Connection: close\r\n\r\n")
                     }
                     output.write(headers.toByteArray(StandardCharsets.UTF_8))
@@ -962,74 +1000,124 @@ object OxyApiServerRuntime {
 
                     var lastSentFull = ""
                     var latestTps = 0f
+                    var streamBroken = false
+                    val sseChannel = Channel<SseDeltaFrame>(capacity = Channel.UNLIMITED)
 
-                    val outcome = engine.generateReplyStream(
-                        userPrompt = latestUserPrompt,
-                        toolMode = OxyToolMode.safeValueOf(toolModeName),
-                        toolContext = toolContext,
-                        persona = effectivePersona,
-                        activeMemories = emptyList(),
-                        recentHistory = history,
-                        settings = hostSettings,
-                        deepThinkEnabled = deepThink,
-                        activeProjectContext = projectContext,
-                        onStatsUpdate = { tps, _ -> latestTps = tps },
-                        onTokenDelta = { accumulated ->
-                            if (accumulated != lastSentFull) {
-                                val deltaPiece = if (accumulated.startsWith(lastSentFull)) {
-                                    accumulated.substring(lastSentFull.length)
-                                } else {
-                                    ""
+                    val outcome = coroutineScope {
+                        // Dedicated async SSE writer so WAN/Cloudflare Tunnel I/O never blocks
+                        // the on-device LLM inference thread or drops tokens/sec.
+                        val writerJob = launch(Dispatchers.IO) {
+                            while (true) {
+                                val first = sseChannel.receiveCatching().getOrNull() ?: break
+                                if (streamBroken) continue
+
+                                var batchDelta = StringBuilder()
+                                var batchRewrite: String? = null
+                                var batchTps = first.tps
+
+                                fun mergeFrame(frame: SseDeltaFrame) {
+                                    if (frame.fullRewrite != null) {
+                                        batchRewrite = frame.fullRewrite
+                                        batchDelta = StringBuilder()
+                                    } else if (batchRewrite != null) {
+                                        batchRewrite = batchRewrite + frame.delta
+                                    } else {
+                                        batchDelta.append(frame.delta)
+                                    }
+                                    if (frame.tps > 0f) batchTps = frame.tps
                                 }
-                                val chunkJson = JSONObject().apply {
-                                    put("id", completionId)
-                                    put("object", "chat.completion.chunk")
-                                    put("model", modelLabel)
-                                    put("oxy_accumulated", accumulated)
-                                    put("oxy_tps", latestTps.toDouble())
-                                    put(
-                                        "choices",
-                                        JSONArray().put(
-                                            JSONObject().apply {
-                                                put("index", 0)
-                                                put("delta", JSONObject().put("content", deltaPiece))
-                                                put("finish_reason", JSONObject.NULL)
-                                            }
-                                        )
-                                    )
+
+                                mergeFrame(first)
+                                // Coalesce any burst of tokens already queued to cut HTTP/2 frame overhead.
+                                while (true) {
+                                    val next = sseChannel.tryReceive().getOrNull() ?: break
+                                    mergeFrame(next)
                                 }
-                                lastSentFull = accumulated
-                                val sseLine = "data: $chunkJson\n\n"
-                                output.write(sseLine.toByteArray(StandardCharsets.UTF_8))
-                                output.flush()
+
+                                val deltaStr = batchDelta.toString()
+                                if (deltaStr.isEmpty() && batchRewrite == null) continue
+
+                                val chunkJsonStr = buildSseChunkJsonString(
+                                    completionId = completionId,
+                                    modelLabel = modelLabel,
+                                    delta = deltaStr,
+                                    fullRewrite = batchRewrite,
+                                    tps = batchTps
+                                )
+                                try {
+                                    val sseLine = "data: $chunkJsonStr\n\n"
+                                    output.write(sseLine.toByteArray(StandardCharsets.UTF_8))
+                                    output.flush()
+                                } catch (_: Throwable) {
+                                    streamBroken = true
+                                }
                             }
                         }
-                    )
 
-                    servedTps = outcome.tokensPerSec
-                    val finalEvent = JSONObject().apply {
-                        put("id", completionId)
-                        put("object", "chat.completion.chunk")
-                        put("model", modelLabel)
-                        put("oxy_final_text", outcome.fullText)
-                        put("oxy_tps", outcome.tokensPerSec.toDouble())
-                        put("oxy_input_tokens", outcome.inputTokens)
-                        put("oxy_output_tokens", outcome.outputTokens)
-                        put("oxy_was_truncated", outcome.wasTruncated)
-                        put("oxy_engine_label", outcome.engineUsedLabel)
-                        put(
-                            "choices",
-                            JSONArray().put(
-                                JSONObject().apply {
-                                    put("index", 0)
-                                    put("delta", JSONObject())
-                                    put("finish_reason", "stop")
+                        try {
+                            engine.generateReplyStream(
+                                userPrompt = latestUserPrompt,
+                                toolMode = OxyToolMode.safeValueOf(toolModeName),
+                                toolContext = toolContext,
+                                persona = effectivePersona,
+                                activeMemories = emptyList(),
+                                recentHistory = history,
+                                settings = hostSettings,
+                                deepThinkEnabled = deepThink,
+                                activeProjectContext = projectContext,
+                                onStatsUpdate = { tps, _ -> latestTps = tps },
+                                onTokenDelta = { accumulated ->
+                                    if (accumulated != lastSentFull && !streamBroken) {
+                                        val isAppend = accumulated.startsWith(lastSentFull)
+                                        val deltaPiece = if (isAppend) {
+                                            accumulated.substring(lastSentFull.length)
+                                        } else {
+                                            ""
+                                        }
+                                        val fullRewrite = if (isAppend) null else accumulated
+                                        lastSentFull = accumulated
+                                        sseChannel.trySend(
+                                            SseDeltaFrame(
+                                                delta = deltaPiece,
+                                                fullRewrite = fullRewrite,
+                                                tps = latestTps
+                                            )
+                                        )
+                                    }
                                 }
                             )
-                        )
+                        } finally {
+                            sseChannel.close()
+                            writerJob.join()
+                        }
                     }
-                    output.write("data: $finalEvent\n\ndata: [DONE]\n\n".toByteArray(StandardCharsets.UTF_8))
-                    output.flush()
+
+                    servedTps = outcome.tokensPerSec
+                    if (!streamBroken) {
+                        val finalEvent = JSONObject().apply {
+                            put("id", completionId)
+                            put("object", "chat.completion.chunk")
+                            put("model", modelLabel)
+                            put("oxy_final_text", outcome.fullText)
+                            put("oxy_tps", outcome.tokensPerSec.toDouble())
+                            put("oxy_input_tokens", outcome.inputTokens)
+                            put("oxy_output_tokens", outcome.outputTokens)
+                            put("oxy_was_truncated", outcome.wasTruncated)
+                            put("oxy_engine_label", outcome.engineUsedLabel)
+                            put(
+                                "choices",
+                                JSONArray().put(
+                                    JSONObject().apply {
+                                        put("index", 0)
+                                        put("delta", JSONObject())
+                                        put("finish_reason", "stop")
+                                    }
+                                )
+                            )
+                        }
+                        output.write("data: $finalEvent\n\ndata: [DONE]\n\n".toByteArray(StandardCharsets.UTF_8))
+                        output.flush()
+                    }
                     recordServedStats(deviceId, outcome.tokensPerSec, outcome.inputTokens + outcome.outputTokens, runner.currentBackendLabel)
                 } else {
                     val outcome = engine.generateReplyStream(
@@ -1079,8 +1167,13 @@ object OxyApiServerRuntime {
                 finalStatus = 500
                 Log.w(API_SERVER_TAG, "API completion error: ${t.message}")
                 runCatching {
-                    if (!streamRequested) {
-                        writeErrorJson(output, 500, t.localizedMessage ?: "Host generation failed")
+                    val errMsg = t.localizedMessage ?: "Host generation failed"
+                    if (streamRequested) {
+                        val errJson = JSONObject().put("error", errMsg).toString()
+                        output.write("data: $errJson\n\ndata: [DONE]\n\n".toByteArray(StandardCharsets.UTF_8))
+                        output.flush()
+                    } else {
+                        writeErrorJson(output, 500, errMsg)
                     }
                 }
             } finally {
@@ -1143,6 +1236,35 @@ object OxyApiServerRuntime {
         }
     }
 
+    private data class SseDeltaFrame(
+        val delta: String,
+        val fullRewrite: String?,
+        val tps: Float
+    )
+
+    internal fun buildSseChunkJsonString(
+        completionId: String,
+        modelLabel: String,
+        delta: String,
+        fullRewrite: String?,
+        tps: Float
+    ): String {
+        return buildString(128 + delta.length + (fullRewrite?.length ?: 0)) {
+            append("{\"id\":\"").append(escapeJsonString(completionId))
+            append("\",\"object\":\"chat.completion.chunk\",\"model\":\"")
+            append(escapeJsonString(modelLabel)).append('"')
+            if (fullRewrite != null) {
+                append(",\"oxy_accumulated\":\"").append(escapeJsonString(fullRewrite)).append('"')
+            }
+            if (tps > 0f) {
+                append(",\"oxy_tps\":").append(String.format(Locale.US, "%.2f", tps))
+            }
+            append(",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"")
+            append(escapeJsonString(delta))
+            append("\"},\"finish_reason\":null}]}")
+        }
+    }
+
     private data class ParsedHttpRequest(
         val method: String,
         val path: String,
@@ -1150,7 +1272,10 @@ object OxyApiServerRuntime {
         val body: String
     )
 
-    private fun readHttpRequest(input: BufferedInputStream): ParsedHttpRequest? {
+    private fun readHttpRequest(
+        input: BufferedInputStream,
+        output: OutputStream? = null
+    ): ParsedHttpRequest? {
         val requestLine = readAsciiLine(input) ?: return null
         val parts = requestLine.trim().split(" ")
         if (parts.size < 2) return null
@@ -1171,20 +1296,64 @@ object OxyApiServerRuntime {
             }
         }
 
-        val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, MAX_REQUEST_BODY_BYTES) ?: 0
-        val body = if (contentLength > 0) {
-            val buf = ByteArray(contentLength)
-            var offset = 0
-            while (offset < contentLength) {
-                val read = input.read(buf, offset, contentLength - offset)
-                if (read <= 0) break
-                offset += read
+        if (output != null && headers["expect"]?.equals("100-continue", ignoreCase = true) == true) {
+            runCatching {
+                output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(StandardCharsets.UTF_8))
+                output.flush()
             }
-            String(buf, 0, offset, StandardCharsets.UTF_8)
-        } else {
-            ""
+        }
+
+        val isChunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
+        val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, MAX_REQUEST_BODY_BYTES) ?: 0
+        val body = when {
+            isChunked -> readChunkedBody(input, MAX_REQUEST_BODY_BYTES)
+            contentLength > 0 -> {
+                val buf = ByteArray(contentLength)
+                var offset = 0
+                while (offset < contentLength) {
+                    val read = input.read(buf, offset, contentLength - offset)
+                    if (read <= 0) break
+                    offset += read
+                }
+                String(buf, 0, offset, StandardCharsets.UTF_8)
+            }
+            else -> ""
         }
         return ParsedHttpRequest(method = method, path = path, headers = headers, body = body)
+    }
+
+    internal fun readChunkedBody(
+        input: BufferedInputStream,
+        maxBytes: Int = MAX_REQUEST_BODY_BYTES
+    ): String {
+        val baos = ByteArrayOutputStream()
+        val buf = ByteArray(4096)
+        while (true) {
+            val sizeLine = readAsciiLine(input) ?: break
+            val chunkSize = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: break
+            if (chunkSize <= 0) {
+                // Consume trailing headers/blank line after 0-byte terminal chunk
+                while (true) {
+                    val trailer = readAsciiLine(input) ?: break
+                    if (trailer.isEmpty()) break
+                }
+                break
+            }
+            var remaining = chunkSize
+            while (remaining > 0) {
+                val toRead = minOf(remaining, buf.size)
+                val read = input.read(buf, 0, toRead)
+                if (read <= 0) return baos.toString(StandardCharsets.UTF_8.name())
+                val allowed = (maxBytes - baos.size()).coerceAtLeast(0)
+                if (allowed > 0) {
+                    baos.write(buf, 0, minOf(read, allowed))
+                }
+                remaining -= read
+            }
+            // Consume CRLF terminating this chunk
+            readAsciiLine(input)
+        }
+        return baos.toString(StandardCharsets.UTF_8.name())
     }
 
     private fun readAsciiLine(input: BufferedInputStream): String? {

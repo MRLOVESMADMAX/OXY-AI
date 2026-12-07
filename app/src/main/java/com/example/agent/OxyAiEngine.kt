@@ -12,11 +12,12 @@ import com.example.data.model.OxyToolMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import java.io.File
 import java.util.Locale
 import java.util.UUID
 
 private const val TAG = "OxyAiEngine"
-private const val MAX_AUTO_CONTINUATIONS = 2
+private const val MAX_AUTO_CONTINUATIONS = 3
 
 data class GenerationOutcome(
     val fullText: String,
@@ -89,8 +90,26 @@ class OxyAiEngine(
         onStatsUpdate: suspend (tokensPerSec: Float, elapsedMs: Long) -> Unit = { _, _ -> },
         onTokenDelta: suspend (accumulatedText: String) -> Unit
     ): GenerationOutcome {
-        val isGreetingEarly = OxyDiffPatchEngine.isSimpleGreetingOrAck(userPrompt)
-        val locationHint = if (!isGreetingEarly) {
+        val isGreeting = OxyDiffPatchEngine.isSimpleGreetingOrAck(userPrompt)
+        val latestArtifact = if (isGreeting) null else OxyDiffPatchEngine.findLatestCodeArtifact(recentHistory)
+        val usePatchMode = OxyDiffPatchEngine.shouldUseDiffPatchPrompt(userPrompt, latestArtifact)
+
+        val analysis = OxyPromptUnderstanding.analyzePrompt(
+            userPrompt = userPrompt,
+            toolMode = toolMode,
+            recentHistory = recentHistory,
+            usePatchMode = usePatchMode
+        )
+        val discipline = mapIntentToDiscipline(analysis.intent)
+        val hasActiveProject = !activeProjectContext.isNullOrBlank()
+        val masterSpec = if (!isGreeting) OxyMasterPromptArchitect.distillMasterSpec(userPrompt) else null
+        val isCodeTask = masterSpec != null || hasActiveProject || discipline in setOf(
+            PromptDiscipline.CODING,
+            PromptDiscipline.DEBUGGING,
+            PromptDiscipline.PATCH_FIX
+        )
+
+        val locationHint = if (shouldIncludeLocationContext(userPrompt, discipline, toolMode, recentHistory)) {
             OxyPromptUnderstanding.buildCurrentLocationHint(userLocation)
         } else {
             null
@@ -135,24 +154,11 @@ class OxyAiEngine(
         }
 
         val turnGuard = SingleTurnResponseGuard(turnId)
-        val isGreeting = OxyDiffPatchEngine.isSimpleGreetingOrAck(userPrompt)
-        val latestArtifact = if (isGreeting) null else OxyDiffPatchEngine.findLatestCodeArtifact(recentHistory)
-        val usePatchMode = OxyDiffPatchEngine.shouldUseDiffPatchPrompt(userPrompt, latestArtifact)
-
-        val analysis = OxyPromptUnderstanding.analyzePrompt(
-            userPrompt = userPrompt,
-            toolMode = toolMode,
-            recentHistory = recentHistory,
-            usePatchMode = usePatchMode
-        )
-        val discipline = mapIntentToDiscipline(analysis.intent)
-
-        val hasActiveProject = !activeProjectContext.isNullOrBlank()
-        val masterSpec = if (!isGreeting) OxyMasterPromptArchitect.distillMasterSpec(userPrompt) else null
         val effectiveUiThemeId = masterSpec?.preferredThemeIdOverride ?: settings.preferredWebUiThemeId
 
         val systemBlock = when {
-            isGreeting -> "You are OXY, a sharp, helpful AI assistant. Reply naturally and warmly in 1-2 short sentences matching the user's language."
+            isGreeting -> "Reply naturally and briefly in 1-2 short conversational sentences matching the user's language. NEVER emit code blocks, HTML, files, or claim anything was repaired. Do NOT state your name or creator unless asked."
+            OxyGeminiSideBrain.isIdentityQuestion(userPrompt) -> "If asked who you are or who made you, reply concisely in 1-2 sentences that you are OXY 4.1, created by MR_GAMING1141, with no code blocks."
             masterSpec != null -> masterSpec.architectSystemDirective
             else -> buildSystemInstruction(
                 persona = persona,
@@ -168,23 +174,36 @@ class OxyAiEngine(
 
         val genStartMs = System.currentTimeMillis()
         var firstTokenMs = 0L
+        var lastUiTrackMs = 0L
         val modelName = settings.activeModelDisplayName
 
-        suspend fun trackDelta(accumulated: String) {
+        suspend fun trackDelta(accumulated: String, forceEmit: Boolean = false) {
             if (turnGuard.isCompleted()) return
             val now = System.currentTimeMillis()
-            if (firstTokenMs == 0L && accumulated.isNotEmpty()) {
+            val isFirstDelta = firstTokenMs == 0L && accumulated.isNotEmpty()
+            if (isFirstDelta) {
                 firstTokenMs = now
             }
+            if (!forceEmit && !isFirstDelta && now - lastUiTrackMs < 55L) {
+                return
+            }
+            lastUiTrackMs = now
             val totalElapsed = (now - genStartMs).coerceAtLeast(1L)
-            val decodeElapsed = if (firstTokenMs > 0L) (now - firstTokenMs).coerceAtLeast(180L) else totalElapsed
+            val decodeElapsed = if (firstTokenMs > 0L) (now - firstTokenMs).coerceAtLeast(250L) else totalElapsed
             val approxTokens = (accumulated.length / 3.2f).coerceAtLeast(if (accumulated.isNotEmpty()) 1f else 0f)
-            val tps = (approxTokens / (decodeElapsed / 1000f)).coerceIn(0f, 999f)
+            val tps = (approxTokens / (decodeElapsed / 1000f)).coerceIn(0f, 320f)
             onStatsUpdate(tps, totalElapsed)
             onTokenDelta(accumulated)
         }
 
-        val dateTimeHint = OxyPromptUnderstanding.buildCurrentDateTimeHintIfRelevant(userPrompt)
+        val dateTimeHint = if (!isCodeTask &&
+            discipline != PromptDiscipline.MATH_LOGIC &&
+            discipline != PromptDiscipline.TRANSLATION
+        ) {
+            OxyPromptUnderstanding.buildCurrentDateTimeHintIfRelevant(userPrompt)
+        } else {
+            null
+        }
         val combinedToolContext = buildString {
             if (!activeProjectContext.isNullOrBlank()) {
                 append(activeProjectContext.trim())
@@ -233,7 +252,8 @@ class OxyAiEngine(
             isBrowserDelegation -> "Using the live web pages just fetched in the browser, give a clear, complete, factual answer about: ${analysis.effectiveSearchQuery}"
             else -> analysis.normalizedPrompt
         }
-        val relevantHistory = if (masterSpec != null) {
+        val isCompactGemma = OxyOnDeviceRunner.isCompactFastGemmaModel(modelPath)
+        val rawRelevantHistory = if (masterSpec != null) {
             emptyList()
         } else {
             selectRelevantHistory(
@@ -246,13 +266,26 @@ class OxyAiEngine(
                 hasActiveProject = hasActiveProject
             )
         }
+        val relevantHistory = if (isCompactGemma && settings.turboSpeedMode && !usePatchMode) {
+            rawRelevantHistory.takeLast(2)
+        } else {
+            rawRelevantHistory
+        }
+        val engineEffectiveBudget = minOf(
+            settings.contextLength,
+            runner.computeRamSafeBudgetCap(settings.contextLength, File(modelPath).name, settings.turboSpeedMode)
+        ).coerceAtLeast(1024)
+        val outputReserve = minOf(
+            settings.maxTokens,
+            OxyOnDeviceRunner.computeOutputReserveTokens(engineEffectiveBudget)
+        )
         val fittedInitial = fitPromptAndHistory(
             systemInstruction = systemBlock,
             toolContext = combinedToolContext,
             userPrompt = effectivePromptText,
             recentHistory = relevantHistory,
-            contextLength = settings.contextLength,
-            outputReserveTokens = minOf(settings.maxTokens, (settings.contextLength * 0.72f).toInt().coerceAtLeast(512))
+            contextLength = engineEffectiveBudget,
+            outputReserveTokens = outputReserve
         )
         val hasGroundedToolContext = toolContext.isNotBlank() ||
             analysis.verifiedCalculationNote != null ||
@@ -267,11 +300,6 @@ class OxyAiEngine(
             effectivePromptText
         }
 
-        val isCodeTask = masterSpec != null || hasActiveProject || discipline in setOf(
-            PromptDiscipline.CODING,
-            PromptDiscipline.DEBUGGING,
-            PromptDiscipline.PATCH_FIX
-        )
         val codingSubType = if (isCodeTask) {
             if (masterSpec != null) {
                 when (masterSpec.domainType) {
@@ -288,24 +316,19 @@ class OxyAiEngine(
         } else {
             null
         }
-        val adaptiveTopK = when {
-            settings.turboSpeedMode && (isCodeTask || discipline == PromptDiscipline.MATH_LOGIC || discipline == PromptDiscipline.LOCAL_SEARCH) -> 16
-            settings.turboSpeedMode -> 20
-            isCodeTask -> 24
-            else -> 36
-        }
-        val adaptiveTopP = when {
-            isCodeTask -> 0.85f
-            settings.turboSpeedMode -> 0.88f
-            else -> 0.90f
-        }
-        val minModelTemp = OxyOnDeviceRunner.minSafeTemperatureForModel(modelPath)
-        val taskMaxTemp = when {
-            isCodeTask -> minOf(analysis.recommendedMaxTemperature, 0.25f)
-            deepThinkEnabled -> minOf(analysis.recommendedMaxTemperature, 0.45f)
-            else -> analysis.recommendedMaxTemperature
-        }
-        val adaptiveTemp = minOf(settings.temperature, taskMaxTemp).coerceAtLeast(minModelTemp)
+        val sampling = computeSamplingPreset(
+            isCodeTask = isCodeTask,
+            modelPath = modelPath,
+            settingsTemperature = settings.temperature,
+            recommendedMaxTemperature = analysis.recommendedMaxTemperature,
+            turboSpeedMode = settings.turboSpeedMode,
+            deepThinkEnabled = deepThinkEnabled
+        )
+        val adaptiveTopK = sampling.topK
+        val adaptiveTopP = sampling.topP
+        val adaptiveTemp = sampling.temperature
+        val adaptiveRepeatPenalty = sampling.repeatPenalty
+        val minModelTemp = OxyOnDeviceRunner.minSafeTemperatureForModel(modelPath, isCodingTask = isCodeTask)
 
         val estimatedInputTokens = ((systemBlock.length + initialPayload.length + fittedInitial.history.sumOf { it.content.length }) / 3.4f)
             .toInt()
@@ -320,6 +343,8 @@ class OxyAiEngine(
             temperature = adaptiveTemp,
             topK = adaptiveTopK,
             topP = adaptiveTopP,
+            repeatPenalty = adaptiveRepeatPenalty,
+            isCodingTask = isCodeTask,
             turboSpeedMode = settings.turboSpeedMode,
             deepThinkEnabled = deepThinkEnabled && !isGreeting,
             isShortConversationalTurn = isGreeting,
@@ -365,56 +390,89 @@ class OxyAiEngine(
             }
         }
 
-        // If the small model fell into a repetition loop (e.g. Gemma 3 1B "console;" spam),
-        // retry ONCE cleanly with fresh history and slightly higher sampling diversity.
+        // If the small model fell into a repetition loop (e.g. Gemma 3 1B "console;" spam):
+        // - If substantial code/text (>=160 chars) was already produced, NEVER restart from zero —
+        //   preserve the clean prefix and let the continuation loop finish forward cleanly!
+        // - Only retry from scratch when it looped immediately at the start (<160 chars), and buffer
+        //   the retry silently so the UI never flickers back to 0.
         if (hitLoop && !isGreeting) {
-            currentCoroutineContext().ensureActive()
-            onEngineNotice("Detected repetition loop — retrying cleanly…")
-            val retryTemp = (adaptiveTemp + 0.22f).coerceIn(0.50f, 0.80f)
-            val retrySystem = if (systemBlock.isBlank()) {
-                "Give a concise, complete, bug-free answer. Never repeat lines or emit empty code fences."
-            } else {
-                "$systemBlock Keep the response concise and complete; never repeat lines or emit empty code fences."
-            }
-            val retryPass = runCatching {
-                runner.generateReplyStream(
-                    modelPath = modelPath,
-                    systemInstruction = retrySystem,
-                    recentHistory = emptyList(),
-                    userPrompt = initialPayload,
-                    contextLength = settings.contextLength,
-                    temperature = retryTemp,
-                    topK = adaptiveTopK,
-                    topP = adaptiveTopP,
-                    turboSpeedMode = settings.turboSpeedMode,
-                    turnId = "${turnId}_clean_retry",
-                    onTokenDelta = { delta -> trackDelta(delta) }
+            val substantialValidPrefix = fullText.length >= 160 && (
+                fullText.contains("```") ||
+                    fullText.contains("<html", ignoreCase = true) ||
+                    fullText.lines().count { it.trim().isNotEmpty() } >= 6
                 )
-            }.getOrNull()
+            val stillUnfinished = OxyGeminiSideBrain.isLikelyTruncatedResponse(fullText) ||
+                OxyOnDeviceRunner.looksTruncatedMidReply(fullText)
 
-            if (retryPass != null && retryPass.text.isNotBlank()) {
-                totalDecodedTokens += retryPass.decodedTokens
-                totalDecodeMs += retryPass.decodeElapsedMs
-                val retryBetter = !retryPass.hitRepetitionLoop || retryPass.text.length >= fullText.length
-                if (retryBetter) {
-                    fullText = retryPass.text
-                    truncated = retryPass.truncatedLikely && !retryPass.hitRepetitionLoop
-                    hitLoop = retryPass.hitRepetitionLoop
-                    activeBackendLabel = retryPass.backendLabel
+            if (substantialValidPrefix) {
+                if (stillUnfinished) {
+                    onEngineNotice("Loop trimmed cleanly — continuing forward without restarting…")
+                    hitLoop = false
+                    truncated = true
+                }
+            } else {
+                currentCoroutineContext().ensureActive()
+                onEngineNotice("Detected early repetition loop — retrying cleanly…")
+                val retryTemp = (adaptiveTemp + 0.22f).coerceIn(0.50f, 0.80f)
+                val retrySystem = if (systemBlock.isBlank()) {
+                    "Give a concise, complete, bug-free answer. Never repeat lines or emit empty code fences."
+                } else {
+                    "$systemBlock Keep the response concise and complete; never repeat lines or emit empty code fences."
+                }
+                val retryPass = runCatching {
+                    runner.generateReplyStream(
+                        modelPath = modelPath,
+                        systemInstruction = retrySystem,
+                        recentHistory = emptyList(),
+                        userPrompt = initialPayload,
+                        contextLength = settings.contextLength,
+                        temperature = retryTemp,
+                        topK = adaptiveTopK,
+                        topP = adaptiveTopP,
+                        repeatPenalty = adaptiveRepeatPenalty,
+                        isCodingTask = isCodeTask,
+                        turboSpeedMode = settings.turboSpeedMode,
+                        turnId = "${turnId}_clean_retry",
+                        onTokenDelta = {}
+                    )
+                }.getOrNull()
+
+                if (retryPass != null && retryPass.text.isNotBlank()) {
+                    totalDecodedTokens += retryPass.decodedTokens
+                    totalDecodeMs += retryPass.decodeElapsedMs
+                    val retryBetter = !retryPass.hitRepetitionLoop || retryPass.text.length >= fullText.length
+                    if (retryBetter) {
+                        fullText = retryPass.text
+                        truncated = retryPass.truncatedLikely && !retryPass.hitRepetitionLoop
+                        hitLoop = retryPass.hitRepetitionLoop
+                        activeBackendLabel = retryPass.backendLabel
+                        trackDelta(fullText)
+                    }
                 }
             }
         }
 
+        val firstDecodeSec = firstPass.decodeElapsedMs.coerceAtLeast(300L) / 1000f
+        val firstPassTps = if (firstPass.decodedTokens > 0) firstPass.decodedTokens / firstDecodeSec else 18f
+        val isSlowCpuDecode = activeBackendLabel.equals("CPU", ignoreCase = true) && firstPassTps < 16f
+
         var continuationsDone = 0
-        val maxContinuationWindowMs = if (isCodeTask) 120_000L else 55_000L
+        val maxContinuationPasses = if (isSlowCpuDecode || isCompactGemma) 1 else MAX_AUTO_CONTINUATIONS
+        val maxContinuationWindowMs = when {
+            isSlowCpuDecode -> 60_000L
+            isCompactGemma -> 75_000L
+            isCodeTask -> 115_000L
+            else -> 60_000L
+        }
 
         // Single-turn guard: never auto-continue simple greetings or looped responses.
         while (!isGreeting && !hitLoop && truncated && fullText.isNotBlank() &&
-            continuationsDone < MAX_AUTO_CONTINUATIONS &&
+            continuationsDone < maxContinuationPasses &&
             (System.currentTimeMillis() - genStartMs) < maxContinuationWindowMs
         ) {
             currentCoroutineContext().ensureActive()
             continuationsDone++
+            onEngineNotice("OXY Loop ($continuationsDone/$maxContinuationPasses) • continuing from cutoff…")
 
             val contSystem = buildContinuationSystemInstruction(fullText)
             val contUserPrompt = buildContinuationUserPrompt(
@@ -432,6 +490,8 @@ class OxyAiEngine(
                     temperature = adaptiveTemp,
                     topK = adaptiveTopK,
                     topP = adaptiveTopP,
+                    repeatPenalty = adaptiveRepeatPenalty,
+                    isCodingTask = isCodeTask,
                     turboSpeedMode = settings.turboSpeedMode,
                     turnId = "${turnId}_cont_$continuationsDone",
                     onTokenDelta = { passDelta ->
@@ -508,10 +568,12 @@ class OxyAiEngine(
                     contextLength = settings.contextLength,
                     temperature = minOf(adaptiveTemp, 0.25f).coerceAtLeast(minModelTemp),
                     topK = adaptiveTopK,
-                    topP = 0.85f,
+                    topP = adaptiveTopP,
+                    repeatPenalty = adaptiveRepeatPenalty,
+                    isCodingTask = true,
                     turboSpeedMode = settings.turboSpeedMode,
                     turnId = "${turnId}_project_rewrite",
-                    onTokenDelta = { delta -> trackDelta(delta) }
+                    onTokenDelta = {}
                 )
             }.getOrNull()
             if (rewritePass != null && rewritePass.text.length > 100 && !rewritePass.hitRepetitionLoop) {
@@ -566,8 +628,7 @@ class OxyAiEngine(
             val extractedHtml = OxyCodeStudioEngine.extractFirstHtmlBlock(fullText)
             val audit = OxyCodeStudioEngine.auditHtmlApp(extractedHtml.orEmpty(), effectivePromptText)
             val elapsedBeforeAuditMs = System.currentTimeMillis() - genStartMs
-            // Allow up to 120s window (Qwen3 1.7B runs ~9-15 tok/s on mobile GPUs) so severe HTML defects
-            // like blank body, unclosed <style>, missing script, or broken DOM IDs ALWAYS get repaired.
+            val repairWindowMs = if (isSlowCpuDecode || isCompactGemma) 40_000L else 100_000L
             val hasFatalBlankOrBrokenDefect = audit.defects.any { d ->
                 d.contains("missing", ignoreCase = true) ||
                     d.contains("blank", ignoreCase = true) ||
@@ -578,7 +639,8 @@ class OxyAiEngine(
                     d.contains("script", ignoreCase = true) ||
                     d.contains("dom id", ignoreCase = true)
             }
-            val shouldRunRepairPass = elapsedBeforeAuditMs < 120_000L && !audit.isValid && audit.defects.isNotEmpty() && (
+            val shouldRunRepairPass = elapsedBeforeAuditMs < repairWindowMs &&
+                !audit.isValid && audit.defects.isNotEmpty() && (
                 !settings.turboSpeedMode || hasFatalBlankOrBrokenDefect
                 )
             if (shouldRunRepairPass) {
@@ -609,12 +671,14 @@ class OxyAiEngine(
                         recentHistory = emptyList(),
                         userPrompt = repairPrompt,
                         contextLength = settings.contextLength,
-                        temperature = minOf(adaptiveTemp, 0.22f).coerceAtLeast(minModelTemp),
-                        topK = 16,
-                        topP = 0.82f,
+                        temperature = minOf(adaptiveTemp, 0.25f).coerceAtLeast(minModelTemp),
+                        topK = adaptiveTopK,
+                        topP = adaptiveTopP,
+                        repeatPenalty = adaptiveRepeatPenalty,
+                        isCodingTask = true,
                         turboSpeedMode = settings.turboSpeedMode,
                         turnId = "${turnId}_code_repair",
-                        onTokenDelta = { delta -> trackDelta(delta) }
+                        onTokenDelta = {}
                     )
                 }.getOrNull()
                 if (repairPass != null && repairPass.text.isNotBlank() && !repairPass.hitRepetitionLoop) {
@@ -636,22 +700,24 @@ class OxyAiEngine(
                 }
             }
         } else if (hitLoop) {
-            trackDelta(fullText)
+            trackDelta(fullText, forceEmit = true)
+        } else if (fullText.isNotEmpty()) {
+            trackDelta(fullText, forceEmit = true)
         }
 
         turnGuard.tryMarkCompleted()
         val nowMs = System.currentTimeMillis()
         val elapsed = (nowMs - genStartMs).coerceAtLeast(1L)
-        val decodeElapsed = if (totalDecodeMs > 120L) {
+        val decodeElapsed = if (totalDecodeMs > 200L) {
             totalDecodeMs
         } else if (firstTokenMs > 0L) {
-            (nowMs - firstTokenMs).coerceAtLeast(200L)
+            (nowMs - firstTokenMs).coerceAtLeast(250L)
         } else {
             elapsed
         }
         val charBasedTokens = (fullText.length / 3.4f).toInt().coerceAtLeast(if (fullText.isNotEmpty()) 1 else 0)
         val finalOutputTokens = maxOf(totalDecodedTokens, charBasedTokens)
-        val tps = (finalOutputTokens.toFloat() / (decodeElapsed / 1000f)).coerceIn(0f, 999f)
+        val tps = (finalOutputTokens.toFloat() / (decodeElapsed / 1000f)).coerceIn(0f, 320f)
         val secStr = String.format(Locale.US, "%.1fs", elapsed / 1000f)
 
         return GenerationOutcome(
@@ -726,8 +792,10 @@ class OxyAiEngine(
         var firstTokenMs = 0L
         val modelName = settings.activeModelDisplayName
         val base = existingText.trimEnd()
-        val minModelTemp = OxyOnDeviceRunner.minSafeTemperatureForModel(modelPath)
-        val contTemp = minOf(settings.temperature, 0.35f).coerceAtLeast(minModelTemp)
+        val contIsCode = existingText.contains("```") || existingText.contains("<html", ignoreCase = true)
+        val minModelTemp = OxyOnDeviceRunner.minSafeTemperatureForModel(modelPath, isCodingTask = contIsCode)
+        val contTemp = minOf(settings.temperature, if (contIsCode) 0.25f else 0.35f).coerceAtLeast(minModelTemp)
+        val contRepeatPenalty = if (contIsCode) 1.12f else 1.06f
 
         suspend fun emitMerged(candidateText: String) {
             val now = System.currentTimeMillis()
@@ -736,9 +804,9 @@ class OxyAiEngine(
                 firstTokenMs = now
             }
             val totalElapsed = (now - genStartMs).coerceAtLeast(1L)
-            val decodeElapsed = if (firstTokenMs > 0L) (now - firstTokenMs).coerceAtLeast(200L) else totalElapsed
+            val decodeElapsed = if (firstTokenMs > 0L) (now - firstTokenMs).coerceAtLeast(250L) else totalElapsed
             val approxTokens = (addedLen / 4f).coerceAtLeast(1f)
-            val tps = (approxTokens / (decodeElapsed / 1000f)).coerceIn(0f, 999f)
+            val tps = (approxTokens / (decodeElapsed / 1000f)).coerceIn(0f, 320f)
             onStatsUpdate(tps, totalElapsed)
             onMergedDelta(candidateText)
         }
@@ -754,8 +822,10 @@ class OxyAiEngine(
             userPrompt = contPrompt,
             contextLength = settings.contextLength,
             temperature = contTemp,
-            topK = if (settings.turboSpeedMode) 20 else 28,
-            topP = 0.88f,
+            topK = 40,
+            topP = 0.90f,
+            repeatPenalty = contRepeatPenalty,
+            isCodingTask = contIsCode,
             turboSpeedMode = settings.turboSpeedMode,
             turnId = "${turnId}_manual_cont_1",
             onWarmupStatus = { status -> onEngineNotice(status) },
@@ -786,8 +856,10 @@ class OxyAiEngine(
                     userPrompt = "Continue directly after the exact last character:\n$ultraTail",
                     contextLength = settings.contextLength,
                     temperature = (contTemp + 0.15f).coerceIn(minModelTemp, 0.70f),
-                    topK = if (settings.turboSpeedMode) 20 else 28,
-                    topP = 0.88f,
+                    topK = 40,
+                    topP = 0.90f,
+                    repeatPenalty = contRepeatPenalty,
+                    isCodingTask = contIsCode,
                     turboSpeedMode = settings.turboSpeedMode,
                     turnId = "${turnId}_manual_cont_2",
                     onTokenDelta = { delta ->
@@ -831,16 +903,16 @@ class OxyAiEngine(
 
         val nowMs = System.currentTimeMillis()
         val elapsed = (nowMs - genStartMs).coerceAtLeast(1L)
-        val decodeElapsed = if (totalDecodeMs > 120L) {
+        val decodeElapsed = if (totalDecodeMs > 200L) {
             totalDecodeMs
         } else if (firstTokenMs > 0L) {
-            (nowMs - firstTokenMs).coerceAtLeast(200L)
+            (nowMs - firstTokenMs).coerceAtLeast(250L)
         } else {
             elapsed
         }
         val addedChars = (finalMerged.length - base.length).coerceAtLeast(0)
         val outputTokens = maxOf(totalDecodedTokens, (addedChars / 3.4f).toInt().coerceAtLeast(1))
-        val tps = (outputTokens.toFloat() / (decodeElapsed / 1000f)).coerceIn(0f, 999f)
+        val tps = (outputTokens.toFloat() / (decodeElapsed / 1000f)).coerceIn(0f, 320f)
         val secStr = String.format(Locale.US, "%.1fs", elapsed / 1000f)
 
         return GenerationOutcome(
@@ -924,7 +996,7 @@ class OxyAiEngine(
                     append("Summarize only the key points in crisp bullet points without inventing facts or outputting code.")
                 }
                 PromptDiscipline.SIMPLE_QA -> {
-                    append("Give a direct, accurate answer in 2-5 concise sentences or crisp bullets matching the user's English or Hinglish language. Never invent facts or output code unless asked.")
+                    append("Give a direct, accurate answer in 2-5 concise sentences or crisp bullets matching the user's English or Hinglish language. If a fact cannot be verified or key details are missing, say so briefly instead of guessing. Do not output code unless asked.")
                 }
                 else -> {
                     if (!isDefaultCore && !(isCodingPersona && nonCodingTask) && discipline != PromptDiscipline.CODING) {
@@ -945,7 +1017,7 @@ class OxyAiEngine(
                         }
                         PromptDiscipline.RESEARCH -> {
                             if (isNotEmpty()) append(" ")
-                            append("Synthesize accurate key takeaways directly from the provided live web results you just fetched in your built-in browser. Use clear headings or Markdown tables matching the user's language, and NEVER tell the user to open Google or their own web browser.")
+                            append("Synthesize accurate key takeaways directly from the provided live web results you just fetched in your built-in browser. Clearly note if sources are incomplete or conflicting, use clear headings or Markdown tables matching the user's language, and NEVER tell the user to open Google or their own web browser.")
                         }
                         PromptDiscipline.STRATEGY_COMPARISON -> {
                             if (isNotEmpty()) append(" ")
@@ -957,7 +1029,7 @@ class OxyAiEngine(
                         }
                         PromptDiscipline.GENERAL -> {
                             if (isEmpty()) {
-                                append("Understand the user's exact intent, obey every explicit constraint strictly, answer accurately without filler, and never invent facts.")
+                                append("Understand the user's exact intent, answer directly without self-intros or unrequested code, and note uncertainty if needed.")
                             }
                         }
                         PromptDiscipline.LOCAL_SEARCH,
@@ -1003,9 +1075,22 @@ class OxyAiEngine(
                 append(deepThinkCue)
             }
             if (activeMemories.isNotEmpty()) {
+                val isCodingTurn = discipline in setOf(
+                    PromptDiscipline.CODING,
+                    PromptDiscipline.DEBUGGING,
+                    PromptDiscipline.PATCH_FIX
+                )
+                val filteredMemories = if (isCodingTurn) {
+                    activeMemories.filterNot { mem ->
+                        mem.category.equals("location", ignoreCase = true) ||
+                            LOCATION_MEMORY_REGEX.containsMatchIn(mem.fact)
+                    }
+                } else {
+                    activeMemories
+                }
                 val rankedMemories = OxySmartMemoryEngine.selectRelevantMemories(
                     userPrompt = userPrompt,
-                    activeMemories = activeMemories,
+                    activeMemories = filteredMemories,
                     maxCount = 5
                 )
                 if (rankedMemories.isNotEmpty()) {
@@ -1019,6 +1104,125 @@ class OxyAiEngine(
     }
 
     companion object {
+        private val LOCATION_MEMORY_REGEX = Regex(
+            """\b(live\s+in|lives\s+in|located\s+in|based\s+in|from\s+[A-Z]|city|state|country|address|gps|coordinates)\b""",
+            RegexOption.IGNORE_CASE
+        )
+
+        internal data class SamplingPreset(
+            val temperature: Float,
+            val topK: Int,
+            val topP: Float,
+            val repeatPenalty: Float
+        )
+
+        internal fun shouldAttachProjectContext(
+            userPrompt: String,
+            discipline: PromptDiscipline,
+            hasFocusedProjectFile: Boolean = false
+        ): Boolean {
+            if (OxyDiffPatchEngine.isSimpleGreetingOrAck(userPrompt)) return false
+            if (OxyGeminiSideBrain.isIdentityQuestion(userPrompt)) return false
+            if (discipline in setOf(PromptDiscipline.CODING, PromptDiscipline.DEBUGGING, PromptDiscipline.PATCH_FIX)) {
+                return true
+            }
+            if (discipline in setOf(
+                    PromptDiscipline.LOCAL_SEARCH,
+                    PromptDiscipline.MATH_LOGIC,
+                    PromptDiscipline.TRANSLATION,
+                    PromptDiscipline.SUMMARIZATION,
+                    PromptDiscipline.SIMPLE_QA
+                )
+            ) {
+                return false
+            }
+            val lower = userPrompt.lowercase(Locale.ROOT)
+            val explicitProjectEditSignal = OxyPromptUnderstanding.containsAnyWordOrPhrase(
+                lower,
+                listOf(
+                    "project", "file", "files", "folder", "workspace", "code", "html", "css",
+                    "js", "javascript", "button", "ui", "layout", "theme", "color", "dark mode",
+                    "light mode", "edit", "update", "change", "modify", "add", "remove", "fix",
+                    "improve", "feature", "refactor", "preview", "index.html", "app.js", "styles.css"
+                )
+            )
+            return hasFocusedProjectFile && explicitProjectEditSignal || explicitProjectEditSignal
+        }
+
+        internal fun shouldIncludeLocationContext(
+            userPrompt: String,
+            discipline: PromptDiscipline,
+            toolMode: OxyToolMode,
+            recentHistory: List<ChatMessage> = emptyList()
+        ): Boolean {
+            if (OxyDiffPatchEngine.isSimpleGreetingOrAck(userPrompt)) return false
+            if (discipline in setOf(
+                    PromptDiscipline.CODING,
+                    PromptDiscipline.DEBUGGING,
+                    PromptDiscipline.PATCH_FIX,
+                    PromptDiscipline.MATH_LOGIC,
+                    PromptDiscipline.TRANSLATION,
+                    PromptDiscipline.SUMMARIZATION
+                )
+            ) {
+                return false
+            }
+            if (discipline == PromptDiscipline.LOCAL_SEARCH) return true
+            if (OxyPromptUnderstanding.isDirectCurrentLocationQuestion(userPrompt) ||
+                OxyPromptUnderstanding.isLocationCorrectionFollowUp(userPrompt)
+            ) {
+                return true
+            }
+            if (OxyPromptUnderstanding.isWeatherQuery(userPrompt) &&
+                OxyPromptUnderstanding.extractWeatherLocation(userPrompt).isNullOrBlank()
+            ) {
+                return true
+            }
+            if (toolMode == OxyToolMode.SEARCH || toolMode == OxyToolMode.DEEP_RESEARCH) {
+                val lower = userPrompt.lowercase(Locale.ROOT)
+                return Regex(
+                    """\b(near|nearest|nearby|closest|local|weather|forecast|temperature|rain|time|news|price|cost|currency|delivery|store|shop|restaurant|hospital|bank|atm|petrol|airport|here|my\s+city|my\s+area|around\s+me)\b"""
+                ).containsMatchIn(lower)
+            }
+            return OxyPromptUnderstanding.isLocationCorrectionFollowUp(
+                recentHistory.lastOrNull { it.role == "user" }?.content.orEmpty()
+            )
+        }
+
+        internal fun computeSamplingPreset(
+            isCodeTask: Boolean,
+            modelPath: String,
+            settingsTemperature: Float,
+            recommendedMaxTemperature: Float,
+            turboSpeedMode: Boolean,
+            deepThinkEnabled: Boolean
+        ): SamplingPreset {
+            val minModelTemp = OxyOnDeviceRunner.minSafeTemperatureForModel(modelPath, isCodingTask = isCodeTask)
+            if (isCodeTask) {
+                val codeTemp = minOf(settingsTemperature, minOf(recommendedMaxTemperature, 0.25f))
+                    .coerceAtLeast(minModelTemp)
+                return SamplingPreset(
+                    temperature = codeTemp,
+                    topK = 40,
+                    topP = 0.90f,
+                    repeatPenalty = 1.12f
+                )
+            }
+            val isCompactGemma = OxyOnDeviceRunner.isCompactFastGemmaModel(modelPath)
+            val taskMaxTemp = if (deepThinkEnabled) {
+                minOf(recommendedMaxTemperature, 0.45f)
+            } else {
+                recommendedMaxTemperature
+            }
+            val temp = minOf(settingsTemperature, taskMaxTemp).coerceAtLeast(minModelTemp)
+            return SamplingPreset(
+                temperature = temp,
+                topK = if (isCompactGemma && turboSpeedMode) 24 else 40,
+                topP = if (turboSpeedMode) 0.90f else 0.92f,
+                repeatPenalty = 1.06f
+            )
+        }
+
         fun fitPromptAndHistory(
             systemInstruction: String,
             toolContext: String,
@@ -1046,7 +1250,8 @@ class OxyAiEngine(
             }
 
             val historyCharBudget = (availableChars - fittedToolContext.length).coerceAtLeast(0)
-            val perTurnCap = (historyCharBudget / 2).coerceIn(250, 2000)
+            val maxPerTurnCap = if (contextLength > 4096) 8000 else 2000
+            val perTurnCap = (historyCharBudget / 2).coerceIn(250, maxPerTurnCap)
             val packed = mutableListOf<ChatMessage>()
             var usedChars = 0
 
@@ -1126,8 +1331,8 @@ class OxyAiEngine(
 
             val insideOpenCodeFence = Regex("```").findAll(base).count() % 2 == 1
             if (insideOpenCodeFence) {
-                // Prevent a restarted opening ```html fence from prematurely closing the open fence!
-                next = next.replaceFirst(Regex("""^\s*```[A-Za-z0-9_+\-#.]*[ \t]*\r?\n"""), "")
+                // Prevent a restarted opening ```html (or ```html file="...") fence from prematurely closing the open fence!
+                next = next.replaceFirst(Regex("""^\s*```[A-Za-z0-9_+\-#.]*(?:[ \t]+[^\r\n]*)?\r?\n"""), "")
             }
 
             val trimmedNext = next.trimStart()
@@ -1187,6 +1392,26 @@ class OxyAiEngine(
                 }
             }
 
+            // 3b. Normalized-line anchor recovery (handles whitespace/indentation drift at cutoff lines)
+            val recentTrimmedBaseLines = tailLines.map { it.trim() }.filter { it.length >= 12 }.takeLast(3).asReversed()
+            if (recentTrimmedBaseLines.isNotEmpty()) {
+                val nextLines = trimmedNext.lines()
+                for (anchorLine in recentTrimmedBaseLines) {
+                    val matchLineIdx = nextLines.indexOfLast { it.trim() == anchorLine }
+                    if (matchLineIdx >= 0) {
+                        val afterLines = nextLines.drop(matchLineIdx + 1).joinToString("\n")
+                        if (afterLines.trim().isNotEmpty()) {
+                            val joined = stitchSuffixPreservingCodeLine(base, baseEndsWithNewline, insideOpenCodeFence, afterLines)
+                            return ContinuationMergeResult(
+                                mergedText = joined,
+                                addedNewChars = afterLines.trim().length,
+                                restartedFromBeginning = false
+                            )
+                        }
+                    }
+                }
+            }
+
             // 4. Detect pure restart-from-beginning duplicates (e.g. restarting `<!DOCTYPE html>` or opening lines)
             if (looksLikeRestartFromBeginning(base, trimmedNext)) {
                 return ContinuationMergeResult(
@@ -1207,12 +1432,12 @@ class OxyAiEngine(
         private fun looksLikeRestartFromBeginning(existing: String, candidate: String): Boolean {
             if (existing.length < 40 || candidate.length < 16) return false
             val normExisting = existing
-                .replaceFirst(Regex("""^\s*```[A-Za-z0-9_+\-#.]*\s*"""), "")
+                .replaceFirst(Regex("""^\s*```[A-Za-z0-9_+\-#.]*(?:[ \t]+[^\r\n]*)?\s*"""), "")
                 .replace(Regex("\\s+"), " ")
                 .trim()
                 .lowercase(Locale.ROOT)
             val normCand = candidate
-                .replaceFirst(Regex("""^\s*```[A-Za-z0-9_+\-#.]*\s*"""), "")
+                .replaceFirst(Regex("""^\s*```[A-Za-z0-9_+\-#.]*(?:[ \t]+[^\r\n]*)?\s*"""), "")
                 .replace(Regex("\\s+"), " ")
                 .trim()
                 .lowercase(Locale.ROOT)
@@ -1272,6 +1497,17 @@ class OxyAiEngine(
             return smartMergeContinuation(existing, continuation).mergedText
         }
 
+        private val CONTINUATION_REQUEST_REGEX = Regex(
+            """^(?:please\s+|plz\s+|pls\s+|bro\s+|oxy\s+)?(?:continue|resume|keep\s+going|go\s+on|carry\s+on|finish(?:\s+(?:it|this|the\s+(?:code|app|reply|response)))?|complete(?:\s+(?:it|this|the\s+(?:code|app|reply|response)))?|auto\s*loop|oxy\s*loop|run\s+loop|loop\s+continue|aage\s+batao|aage\s+likho|poora\s+karo|pura\s+karo)[.!?\s]*$""",
+            RegexOption.IGNORE_CASE
+        )
+
+        fun isContinuationRequest(prompt: String): Boolean {
+            val trimmed = prompt.trim()
+            if (trimmed.isEmpty() || trimmed.length > 64) return false
+            return CONTINUATION_REQUEST_REGEX.matches(trimmed)
+        }
+
         internal fun selectRelevantHistory(
             userPrompt: String,
             isGreeting: Boolean,
@@ -1303,7 +1539,7 @@ class OxyAiEngine(
         internal fun sanitizeFinalGeneratedOutput(raw: String, ensureClosedFence: Boolean = false): String {
             // Strip empty triple-backtick blocks that produce blank code cards in Markdown
             var cleaned = raw
-                .replace(Regex("""```[A-Za-z0-9_+-]*\s*```"""), "")
+                .replace(Regex("""```[A-Za-z0-9_+-]*(?:[ \t]+[^\r\n`]*)?\s*```"""), "")
                 .replace(Regex("""(?m)^\s*\[VERIFIED FACT\]\s*"""), "")
                 .replace(Regex("""(?m)^\s*Verified context:\s*$"""), "")
                 .trim()

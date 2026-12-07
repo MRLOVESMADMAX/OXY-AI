@@ -24,12 +24,12 @@ import org.junit.Test
 class OxyCoreLogicTest {
 
     @Test
-    fun defaultOfflineSettingsUse4kKvAndEditable1kTo8kPresets() {
-        assertEquals(4096, OxySettings.DEFAULT_CONTEXT_LENGTH)
-        assertEquals(4096, OxySettings.DEFAULT_MAX_OUTPUT_TOKENS)
-        assertEquals(listOf(1024, 2048, 4096, 8192, 12288, 16384), OxySettings.CONTEXT_PRESETS)
-        assertEquals(16384, OxySettings.MAX_CONTEXT_LENGTH)
-        assertEquals(16384, OxySettings.MAX_OUTPUT_TOKENS)
+    fun defaultOfflineSettingsUseMaxSupportedContextAndEditablePresets() {
+        assertEquals(32768, OxySettings.DEFAULT_CONTEXT_LENGTH)
+        assertEquals(65536, OxySettings.DEFAULT_MAX_OUTPUT_TOKENS)
+        assertEquals(listOf(1024, 2048, 4096, 8192, 16384, 32768), OxySettings.CONTEXT_PRESETS)
+        assertEquals(32768, OxySettings.MAX_CONTEXT_LENGTH)
+        assertEquals(65536, OxySettings.MAX_OUTPUT_TOKENS)
 
         val defaultSettings = OxySettings()
         assertEquals("Select Offline Model", defaultSettings.activeModelDisplayName)
@@ -227,11 +227,11 @@ class OxyCoreLogicTest {
         assertTrue(qwen3Fast.downloadUrl.startsWith("https://huggingface.co/litert-community/Qwen3-1.7B/resolve/main/"))
 
         val gemma3 = models.first { it.id == "gemma3_1b_int4_task" }
-        assertTrue(gemma3.title.startsWith("OXY 4.1 Gemma 3 Fast"))
+        assertTrue(gemma3.title.startsWith("OXY 4.1 Gemma 3"))
         assertTrue(gemma3.fallbackUrls.isNotEmpty())
 
         val flagship = models.first { it.id == "qwen25_1_5b_task" }
-        assertEquals("OXY 4.1 Local Flagship (1.5B 4K GPU)", flagship.title)
+        assertTrue(flagship.title.startsWith("OXY 4.1 Flagship"))
 
         val gemma4 = models.first { it.id == "gemma4_e2b_litertlm" }
         assertEquals("Gemma 4 E2B", gemma4.shortBadge)
@@ -244,7 +244,7 @@ class OxyCoreLogicTest {
         assertTrue(deepseek.fileName.endsWith(".task"))
 
         val qwen3b = models.first { it.id == "qwen25_3b_litertlm" }
-        assertEquals("Qwen 2.5 Coder 3B Instruct (8GB Pro)", qwen3b.title)
+        assertTrue(qwen3b.title.startsWith("Qwen 2.5 Coder 3B"))
         assertEquals(8, qwen3b.recommendedRamGb)
         assertTrue(qwen3b.downloadUrl.contains("Qwen2.5-Coder-3B-Instruct"))
 

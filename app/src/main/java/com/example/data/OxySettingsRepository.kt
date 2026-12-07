@@ -10,12 +10,15 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.data.model.DailyTokenEntry
 import com.example.data.model.LocalAccountProfile
 import com.example.data.model.OxySettings
 import com.example.data.model.OxyThemeMode
 import com.example.data.model.OxyTokenUsageStats
+import com.example.data.model.TokenUsageSnapshot
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import java.io.IOException
 import java.text.SimpleDateFormat
@@ -45,6 +48,7 @@ class OxySettingsRepository(private val context: Context) {
         val LIFETIME_OUTPUT_TOKENS = longPreferencesKey("lifetime_output_tokens")
         val LIFETIME_TURNS = intPreferencesKey("lifetime_turns")
         val DAILY_TOKEN_USAGE_MAP = stringPreferencesKey("daily_token_usage_map")
+        val TOKEN_USAGE_OWNER_UID = stringPreferencesKey("token_usage_owner_uid")
         val LOCAL_ACCOUNT_ID = stringPreferencesKey("local_account_id")
         val LOCAL_ACCOUNT_NAME = stringPreferencesKey("local_account_name")
         val LOCAL_ACCOUNT_SIGNED_IN = booleanPreferencesKey("local_account_signed_in")
@@ -58,7 +62,9 @@ class OxySettingsRepository(private val context: Context) {
         val REMOTE_MODEL_NAME = stringPreferencesKey("remote_model_name")
         val LOCAL_DEVICE_ID = stringPreferencesKey("local_device_id")
         val API_PAIRED_DEVICES_JSON = stringPreferencesKey("api_paired_devices_json")
+        val API_PUBLIC_ENDPOINT_URL = stringPreferencesKey("api_public_endpoint_url")
         val GEMINI_SIDE_BRAIN_ENABLED = booleanPreferencesKey("gemini_side_brain_enabled")
+        val MAX_CONTEXT_MIGRATED_V63 = booleanPreferencesKey("max_context_migrated_v63")
     }
 
     val settingsFlow: Flow<OxySettings> = context.oxySettingsDataStore.data
@@ -88,6 +94,7 @@ class OxySettingsRepository(private val context: Context) {
                 apiServerKey = prefs[Keys.API_SERVER_KEY] ?: "",
                 apiServerPort = (prefs[Keys.API_SERVER_PORT] ?: OxySettings.DEFAULT_API_PORT).coerceIn(1024, 65535),
                 apiRequireApproval = prefs[Keys.API_REQUIRE_APPROVAL] ?: true,
+                apiPublicEndpointUrl = prefs[Keys.API_PUBLIC_ENDPOINT_URL] ?: "",
                 remoteApiEnabled = prefs[Keys.REMOTE_API_ENABLED] ?: false,
                 remoteApiBaseUrl = prefs[Keys.REMOTE_API_BASE_URL] ?: "",
                 remoteApiKey = prefs[Keys.REMOTE_API_KEY] ?: "",
@@ -149,29 +156,104 @@ class OxySettingsRepository(private val context: Context) {
         }
         .map { prefs -> prefs[Keys.API_PAIRED_DEVICES_JSON].orEmpty() }
 
-    suspend fun recordTokenUsage(inputTokens: Int, outputTokens: Int) {
-        val safeIn = inputTokens.coerceAtLeast(0).toLong()
-        val safeOut = outputTokens.coerceAtLeast(0).toLong()
-        if (safeIn == 0L && safeOut == 0L) return
-        val today = todayDateKey()
+    suspend fun readLocalTokenUsageSnapshot(): Pair<String, TokenUsageSnapshot> {
+        val prefs = context.oxySettingsDataStore.data
+            .catch { exception ->
+                if (exception is IOException) {
+                    emit(androidx.datastore.preferences.core.emptyPreferences())
+                } else {
+                    throw exception
+                }
+            }
+            .first()
+        val ownerUid = prefs[Keys.TOKEN_USAGE_OWNER_UID].orEmpty()
+        val snapshot = TokenUsageSnapshot(
+            userId = ownerUid,
+            lifetimeInputTokens = (prefs[Keys.LIFETIME_INPUT_TOKENS] ?: 0L).coerceAtLeast(0L),
+            lifetimeOutputTokens = (prefs[Keys.LIFETIME_OUTPUT_TOKENS] ?: 0L).coerceAtLeast(0L),
+            lifetimeTurns = (prefs[Keys.LIFETIME_TURNS] ?: 0).coerceAtLeast(0).toLong(),
+            dailyUsage = prefs[Keys.DAILY_TOKEN_USAGE_MAP].orEmpty()
+        )
+        return ownerUid to snapshot
+    }
+
+    suspend fun applySyncedTokenUsageSnapshot(ownerUid: String, snapshot: TokenUsageSnapshot) {
+        val safeIn = snapshot.lifetimeInputTokens.coerceAtLeast(0L)
+        val safeOut = snapshot.lifetimeOutputTokens.coerceAtLeast(0L)
+        val safeTurns = snapshot.lifetimeTurns.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+        val cleanDaily = serializeDailyUsageMap(
+            parseDailyUsageString(snapshot.dailyUsage),
+            todayDateKey()
+        )
         context.oxySettingsDataStore.edit { prefs ->
-            val daily = parseDailyUsageString(prefs[Keys.DAILY_TOKEN_USAGE_MAP].orEmpty()).toMutableMap()
-            val prev = daily[today] ?: (0L to 0L)
-            daily[today] = (prev.first + safeIn) to (prev.second + safeOut)
-            prefs[Keys.DAILY_TOKEN_USAGE_MAP] = serializeDailyUsageMap(daily, today)
-            prefs[Keys.LIFETIME_INPUT_TOKENS] = (prefs[Keys.LIFETIME_INPUT_TOKENS] ?: 0L) + safeIn
-            prefs[Keys.LIFETIME_OUTPUT_TOKENS] = (prefs[Keys.LIFETIME_OUTPUT_TOKENS] ?: 0L) + safeOut
-            prefs[Keys.LIFETIME_TURNS] = (prefs[Keys.LIFETIME_TURNS] ?: 0) + 1
+            if (ownerUid.isNotBlank()) {
+                prefs[Keys.TOKEN_USAGE_OWNER_UID] = ownerUid
+            }
+            prefs[Keys.DAILY_TOKEN_USAGE_MAP] = cleanDaily
+            prefs[Keys.LIFETIME_INPUT_TOKENS] = safeIn
+            prefs[Keys.LIFETIME_OUTPUT_TOKENS] = safeOut
+            prefs[Keys.LIFETIME_TURNS] = safeTurns
         }
     }
 
-    suspend fun resetTokenUsage() {
+    suspend fun recordTokenUsage(
+        inputTokens: Int,
+        outputTokens: Int,
+        ownerUid: String? = null
+    ): TokenUsageSnapshot {
+        val safeIn = inputTokens.coerceAtLeast(0).toLong()
+        val safeOut = outputTokens.coerceAtLeast(0).toLong()
+        if (safeIn == 0L && safeOut == 0L) {
+            return readLocalTokenUsageSnapshot().second
+        }
+        val today = todayDateKey()
+        var resulting = TokenUsageSnapshot()
         context.oxySettingsDataStore.edit { prefs ->
+            if (!ownerUid.isNullOrBlank()) {
+                prefs[Keys.TOKEN_USAGE_OWNER_UID] = ownerUid
+            }
+            val daily = parseDailyUsageString(prefs[Keys.DAILY_TOKEN_USAGE_MAP].orEmpty()).toMutableMap()
+            val prev = daily[today] ?: (0L to 0L)
+            daily[today] = (prev.first + safeIn) to (prev.second + safeOut)
+            val serializedDaily = serializeDailyUsageMap(daily, today)
+            val nextIn = (prefs[Keys.LIFETIME_INPUT_TOKENS] ?: 0L).coerceAtLeast(0L) + safeIn
+            val nextOut = (prefs[Keys.LIFETIME_OUTPUT_TOKENS] ?: 0L).coerceAtLeast(0L) + safeOut
+            val nextTurns = (prefs[Keys.LIFETIME_TURNS] ?: 0).coerceAtLeast(0) + 1
+            prefs[Keys.DAILY_TOKEN_USAGE_MAP] = serializedDaily
+            prefs[Keys.LIFETIME_INPUT_TOKENS] = nextIn
+            prefs[Keys.LIFETIME_OUTPUT_TOKENS] = nextOut
+            prefs[Keys.LIFETIME_TURNS] = nextTurns
+            resulting = TokenUsageSnapshot(
+                userId = ownerUid.orEmpty().ifBlank { prefs[Keys.TOKEN_USAGE_OWNER_UID].orEmpty() },
+                lifetimeInputTokens = nextIn,
+                lifetimeOutputTokens = nextOut,
+                lifetimeTurns = nextTurns.toLong(),
+                dailyUsage = serializedDaily
+            )
+        }
+        return resulting
+    }
+
+    suspend fun resetTokenUsage(ownerUid: String? = null): TokenUsageSnapshot {
+        var resolvedUid = ownerUid.orEmpty()
+        context.oxySettingsDataStore.edit { prefs ->
+            if (!ownerUid.isNullOrBlank()) {
+                prefs[Keys.TOKEN_USAGE_OWNER_UID] = ownerUid
+            } else {
+                resolvedUid = prefs[Keys.TOKEN_USAGE_OWNER_UID].orEmpty()
+            }
             prefs[Keys.DAILY_TOKEN_USAGE_MAP] = ""
             prefs[Keys.LIFETIME_INPUT_TOKENS] = 0L
             prefs[Keys.LIFETIME_OUTPUT_TOKENS] = 0L
             prefs[Keys.LIFETIME_TURNS] = 0
         }
+        return TokenUsageSnapshot(
+            userId = resolvedUid,
+            lifetimeInputTokens = 0L,
+            lifetimeOutputTokens = 0L,
+            lifetimeTurns = 0L,
+            dailyUsage = ""
+        )
     }
 
     suspend fun signInLocalAccount(displayName: String): LocalAccountProfile {
@@ -229,8 +311,19 @@ class OxySettingsRepository(private val context: Context) {
         }
     }
 
+    suspend fun ensureMaxContextLimitOnce() {
+        context.oxySettingsDataStore.edit { prefs ->
+            if (prefs[Keys.MAX_CONTEXT_MIGRATED_V63] != true) {
+                prefs[Keys.CONTEXT_LENGTH] = OxySettings.MAX_CONTEXT_LENGTH
+                prefs[Keys.MAX_TOKENS] = OxySettings.MAX_OUTPUT_TOKENS
+                prefs[Keys.MAX_CONTEXT_MIGRATED_V63] = true
+            }
+        }
+    }
+
     suspend fun updateContextLength(contextLength: Int) {
         context.oxySettingsDataStore.edit {
+            it[Keys.MAX_CONTEXT_MIGRATED_V63] = true
             it[Keys.CONTEXT_LENGTH] = contextLength.coerceIn(
                 OxySettings.MIN_CONTEXT_LENGTH,
                 OxySettings.MAX_CONTEXT_LENGTH
@@ -246,6 +339,7 @@ class OxySettingsRepository(private val context: Context) {
 
     suspend fun updateMaxTokens(maxTokens: Int) {
         context.oxySettingsDataStore.edit {
+            it[Keys.MAX_CONTEXT_MIGRATED_V63] = true
             it[Keys.MAX_TOKENS] = maxTokens.coerceIn(
                 OxySettings.MIN_OUTPUT_TOKENS,
                 OxySettings.MAX_OUTPUT_TOKENS
@@ -298,6 +392,12 @@ class OxySettingsRepository(private val context: Context) {
     suspend fun updateApiRequireApproval(requireApproval: Boolean) {
         context.oxySettingsDataStore.edit {
             it[Keys.API_REQUIRE_APPROVAL] = requireApproval
+        }
+    }
+
+    suspend fun updateApiPublicEndpointUrl(url: String) {
+        context.oxySettingsDataStore.edit {
+            it[Keys.API_PUBLIC_ENDPOINT_URL] = url.trim()
         }
     }
 
@@ -406,6 +506,21 @@ class OxySettingsRepository(private val context: Context) {
                 .joinToString(";") { (key, pair) -> "$key:${pair.first},${pair.second}" }
         }
 
+        private fun formatDateKeyFromEpochDay(epochDay: Long): String {
+            val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            return fmt.format(Date(epochDay * MS_PER_DAY))
+        }
+
+        private fun shortWeekdayLabel(epochDay: Long, isToday: Boolean): String {
+            if (isToday) return "Today"
+            val fmt = SimpleDateFormat("EEE", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            return fmt.format(Date(epochDay * MS_PER_DAY)).take(3)
+        }
+
         internal fun aggregateTokenUsage(
             dailyMap: Map<String, Pair<Long, Long>>,
             lifetimeInput: Long,
@@ -420,9 +535,12 @@ class OxySettingsRepository(private val context: Context) {
             var weekOut = 0L
             var monthIn = 0L
             var monthOut = 0L
+            var peakDay = 0L
 
             for ((dateKey, counts) in dailyMap) {
                 val (inp, outp) = counts
+                val daySum = (inp + outp).coerceAtLeast(0L)
+                if (daySum > peakDay) peakDay = daySum
                 if (dateKey == todayDateStr) {
                     todayIn += inp
                     todayOut += outp
@@ -439,6 +557,46 @@ class OxySettingsRepository(private val context: Context) {
                 }
             }
 
+            val last7Days = if (todayDay != null) {
+                (6L downTo 0L).map { offset ->
+                    val day = todayDay - offset
+                    val key = formatDateKeyFromEpochDay(day)
+                    val counts = dailyMap[key] ?: (0L to 0L)
+                    DailyTokenEntry(
+                        dateKey = key,
+                        dayLabel = shortWeekdayLabel(day, isToday = offset == 0L),
+                        inputTokens = counts.first.coerceAtLeast(0L),
+                        outputTokens = counts.second.coerceAtLeast(0L)
+                    )
+                }
+            } else {
+                emptyList()
+            }
+
+            val activeStreakDays = if (todayDay != null) {
+                val hasTodayUsage = dailyMap[todayDateStr]?.let { it.first + it.second > 0L } == true
+                var cursorDay = if (hasTodayUsage) todayDay else todayDay - 1L
+                var streak = 0
+                for (i in 0 until 36) {
+                    val key = formatDateKeyFromEpochDay(cursorDay)
+                    val total = dailyMap[key]?.let { it.first + it.second } ?: 0L
+                    if (total > 0L) {
+                        streak++
+                        cursorDay--
+                    } else {
+                        break
+                    }
+                }
+                streak
+            } else {
+                0
+            }
+
+            val resolvedIn = maxOf(lifetimeInput, monthIn)
+            val resolvedOut = maxOf(lifetimeOutput, monthOut)
+            val safeTurns = lifetimeTurns.coerceAtLeast(0).toLong()
+            val avgPerTurn = if (safeTurns > 0L) (resolvedIn + resolvedOut) / safeTurns else 0L
+
             return OxyTokenUsageStats(
                 todayInputTokens = todayIn,
                 todayOutputTokens = todayOut,
@@ -446,9 +604,51 @@ class OxySettingsRepository(private val context: Context) {
                 weekOutputTokens = weekOut,
                 monthInputTokens = monthIn,
                 monthOutputTokens = monthOut,
-                lifetimeInputTokens = maxOf(lifetimeInput, monthIn),
-                lifetimeOutputTokens = maxOf(lifetimeOutput, monthOut),
-                lifetimeTurns = lifetimeTurns.coerceAtLeast(0).toLong()
+                lifetimeInputTokens = resolvedIn,
+                lifetimeOutputTokens = resolvedOut,
+                lifetimeTurns = safeTurns,
+                last7Days = last7Days,
+                activeStreakDays = activeStreakDays,
+                avgTokensPerTurn = avgPerTurn,
+                peakDayTokens = peakDay
+            )
+        }
+
+        internal fun mergeTokenUsageSnapshots(
+            local: TokenUsageSnapshot,
+            cloud: TokenUsageSnapshot,
+            todayDateStr: String = todayDateKey()
+        ): TokenUsageSnapshot {
+            val localDaily = parseDailyUsageString(local.dailyUsage)
+            val cloudDaily = parseDailyUsageString(cloud.dailyUsage)
+            val mergedDaily = linkedMapOf<String, Pair<Long, Long>>()
+            (localDaily.keys + cloudDaily.keys).forEach { dateKey ->
+                val l = localDaily[dateKey] ?: (0L to 0L)
+                val c = cloudDaily[dateKey] ?: (0L to 0L)
+                mergedDaily[dateKey] = maxOf(l.first, c.first) to maxOf(l.second, c.second)
+            }
+            val mergedDailyInSum = mergedDaily.values.sumOf { it.first }
+            val mergedDailyOutSum = mergedDaily.values.sumOf { it.second }
+            val mergedIn = maxOf(
+                local.lifetimeInputTokens.coerceAtLeast(0L),
+                cloud.lifetimeInputTokens.coerceAtLeast(0L),
+                mergedDailyInSum
+            )
+            val mergedOut = maxOf(
+                local.lifetimeOutputTokens.coerceAtLeast(0L),
+                cloud.lifetimeOutputTokens.coerceAtLeast(0L),
+                mergedDailyOutSum
+            )
+            val mergedTurns = maxOf(
+                local.lifetimeTurns.coerceAtLeast(0L),
+                cloud.lifetimeTurns.coerceAtLeast(0L)
+            )
+            return TokenUsageSnapshot(
+                userId = cloud.userId.ifBlank { local.userId },
+                lifetimeInputTokens = mergedIn,
+                lifetimeOutputTokens = mergedOut,
+                lifetimeTurns = mergedTurns,
+                dailyUsage = serializeDailyUsageMap(mergedDaily, todayDateStr)
             )
         }
     }

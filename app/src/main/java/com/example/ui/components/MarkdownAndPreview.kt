@@ -29,18 +29,21 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -73,8 +76,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -116,17 +121,77 @@ import java.util.Locale
 
 internal sealed interface MarkdownBlock {
     data class TextBlock(val text: String) : MarkdownBlock
-    data class CodeBlock(val language: String, val code: String) : MarkdownBlock
+    data class CodeBlock(
+        val language: String,
+        val code: String,
+        val fileName: String? = null
+    ) : MarkdownBlock
     data class PatchBlock(val patch: CodePatchBlock) : MarkdownBlock
     data class TableBlock(val headers: List<String>, val rows: List<List<String>>) : MarkdownBlock
+}
+
+internal fun extractFenceFileName(headerAttr: String): String? {
+    val attr = headerAttr.trim()
+    if (attr.isEmpty()) return null
+    val keyValue = Regex(
+        """(?:file|path|filename)\s*=\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s\r\n]+))""",
+        RegexOption.IGNORE_CASE
+    ).find(attr)
+    if (keyValue != null) {
+        return keyValue.groupValues[1]
+            .ifBlank { keyValue.groupValues[2] }
+            .ifBlank { keyValue.groupValues[3] }
+            .trim()
+            .ifBlank { null }
+    }
+    val bare = attr.split(Regex("\\s+")).firstOrNull { token ->
+        token.contains('.') && !token.startsWith("<") && !token.startsWith("{") && !token.startsWith("(")
+    }?.trim('"', '\'', '`', ',')
+    return bare?.takeIf { it.isNotBlank() && it.length <= 80 }
+}
+
+internal fun extractArtifactTitle(
+    language: String,
+    fileName: String?,
+    code: String
+): String {
+    val lowerLang = language.lowercase(Locale.US)
+    if (lowerLang in setOf("html", "htm") || code.contains("<title", ignoreCase = true)) {
+        val titleMatch = Regex(
+            """<title\b[^>]*>(.*?)</title>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        ).find(code)
+        val title = titleMatch?.groupValues?.getOrNull(1)
+            ?.replace(Regex("<[^>]+>"), "")
+            ?.replace(Regex("\\s+"), " ")
+            ?.trim()
+        if (!title.isNullOrBlank()) return title.take(56)
+    }
+    if (!fileName.isNullOrBlank()) return fileName
+    return when (lowerLang) {
+        "html", "htm" -> "Interactive Web App"
+        "svg" -> "SVG Graphic"
+        "kotlin", "kt", "kts" -> "Kotlin Module"
+        "python", "py" -> "Python Script"
+        "javascript", "js" -> "JavaScript Module"
+        "typescript", "ts", "tsx" -> "TypeScript Module"
+        "css" -> "Stylesheet"
+        "json" -> "JSON Document"
+        "sql" -> "SQL Script"
+        "bash", "sh", "shell", "zsh" -> "Shell Script"
+        else -> "${language.uppercase(Locale.US)} Artifact"
+    }
 }
 
 internal fun parseMarkdownBlocks(rawInput: String): List<MarkdownBlock> {
     val raw = com.example.agent.OxyOnDeviceRunner.sanitizeEscapedModelOutput(rawInput)
         .replace("\r\n", "\n")
     val result = mutableListOf<MarkdownBlock>()
-    // Supports ```lang\n..., ```lang  \n..., and single-line ```html <!DOCTYPE html>...
-    val regex = Regex("```[ \\t]*([A-Za-z0-9_+\\-#.]*)(?:[ \\t]*\\n|[ \\t]+(?=<|\\{|\\(|import |def |fun |function |const |let |var ))([\\s\\S]*?)(?:```|$)")
+    // Supports ```lang\n..., ```lang file="index.html"\n..., ```lang path=app.js\n...,
+    // and single-line ```html <!DOCTYPE html>...
+    val regex = Regex(
+        "```[ \\t]*([A-Za-z0-9_+\\-#.]*)(?:[ \\t]+(?!<|\\{|\\(|(?:import|def|fun|function|const|let|var)\\b)([^\\n]+))?(?:[ \\t]*\\n|[ \\t]+(?=<|\\{|\\(|import |def |fun |function |const |let |var ))([\\s\\S]*?)(?:```|$)"
+    )
     var cursor = 0
     for (match in regex.findAll(raw)) {
         if (match.range.first > cursor) {
@@ -136,7 +201,8 @@ internal fun parseMarkdownBlocks(rawInput: String): List<MarkdownBlock> {
             }
         }
         val lang = match.groupValues[1].trim().ifBlank { "text" }
-        val code = match.groupValues[2].trimEnd()
+        val fileName = extractFenceFileName(match.groupValues[2])
+        val code = match.groupValues[3].trimEnd()
         val parsedPatches = if (lang.lowercase(Locale.US) in setOf("oxy-patch", "patch", "diff", "search-replace") ||
             code.contains("<<<<<<< SEARCH", ignoreCase = true)
         ) {
@@ -153,7 +219,7 @@ internal fun parseMarkdownBlocks(rawInput: String): List<MarkdownBlock> {
                 )
             }
         } else if (code.isNotBlank()) {
-            result.add(MarkdownBlock.CodeBlock(language = lang, code = code))
+            result.add(MarkdownBlock.CodeBlock(language = lang, code = code, fileName = fileName))
         }
         cursor = match.range.last + 1
     }
@@ -362,6 +428,7 @@ fun RichMarkdownContent(
                 is MarkdownBlock.CodeBlock -> {
                     CodeStudioCard(
                         language = block.language,
+                        fileName = block.fileName,
                         code = block.code,
                         canPreviewHtml = isHtmlPreviewable(block.language, block.code),
                         onCopy = { onCopyCode(block.code) },
@@ -676,9 +743,11 @@ private fun formatInlineMarkdown(line: String, palette: OxyPalette): AnnotatedSt
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CodeStudioCard(
     language: String,
+    fileName: String?,
     code: String,
     canPreviewHtml: Boolean,
     onCopy: () -> Unit,
@@ -689,135 +758,416 @@ private fun CodeStudioCard(
     palette: OxyPalette,
     isStreaming: Boolean = false
 ) {
-    // Skip expensive full-buffer regex syntax highlighting while live tokens are streaming
-    // so GPU/CPU stays focused on token decoding (boosts on-device tok/s).
-    val highlighted = remember(language, code, isStreaming) {
-        if (isStreaming) {
+    val lineCount = remember(code) { code.lines().size.coerceAtLeast(1) }
+    val isSubstantialArtifact = lineCount >= 6 || code.length >= 200 || !fileName.isNullOrBlank()
+    var userToggledCode by remember { mutableStateOf(false) }
+    var codeExpanded by remember { mutableStateOf(!isSubstantialArtifact) }
+    LaunchedEffect(isSubstantialArtifact) {
+        if (!userToggledCode && isSubstantialArtifact) {
+            codeExpanded = false
+        }
+    }
+    val artifactTitle = remember(language, fileName, code) {
+        extractArtifactTitle(language, fileName, code)
+    }
+
+    // Only syntax-highlight when the inline code view is actually visible & finished streaming
+    // so GPU/CPU stays focused on token decoding and scrolling stays silky smooth.
+    val highlighted = remember(language, code, isStreaming, codeExpanded) {
+        if (!codeExpanded) {
+            AnnotatedString("")
+        } else if (isStreaming) {
             AnnotatedString(code, spanStyle = SpanStyle(color = Color(0xFFE6EDF3)))
         } else {
             highlightSyntax(language, code)
         }
     }
 
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = palette.codeBg,
-        border = BorderStroke(1.dp, palette.borderSubtle),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(palette.codeHeader)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = language.lowercase(),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color(0xFFB3B9C5)
-                )
+    if (isSubstantialArtifact) {
+        val cardBorder = if (isStreaming) {
+            palette.green.copy(alpha = 0.55f)
+        } else {
+            palette.border
+        }
+        val primaryAccent = if (canPreviewHtml) palette.green else Color(0xFF60A5FA)
 
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = palette.surface,
+            border = BorderStroke(1.dp, cardBorder),
+            tonalElevation = 2.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+        ) {
+            Column {
+                // Claude-style Artifact Hero Card — tap to open interactive Preview / Canvas (or toggle code while streaming)
                 Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            Brush.horizontalGradient(
+                                colors = listOf(
+                                    palette.surfaceHigh.copy(alpha = 0.92f),
+                                    palette.surface
+                                )
+                            )
+                        )
+                        .clickable {
+                            when {
+                                canPreviewHtml -> onPreviewHtml()
+                                isStreaming -> {
+                                    userToggledCode = true
+                                    codeExpanded = !codeExpanded
+                                }
+                                else -> onOpenCanvas()
+                            }
+                        }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .clickable(onClick = onOpenCanvas)
-                            .padding(horizontal = 6.dp, vertical = 4.dp)
-                            .testTag("open_canvas_button_$cardIndex")
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = primaryAccent.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, primaryAccent.copy(alpha = 0.35f)),
+                        modifier = Modifier.size(42.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Edit,
-                            contentDescription = "Open in Canvas",
-                            tint = Color(0xFF60A5FA),
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(modifier = Modifier.width(3.dp))
-                        Text(
-                            text = "Canvas",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White
-                        )
-                    }
-
-                    if (canPreviewHtml) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .clickable(onClick = onPreviewHtml)
-                                .padding(horizontal = 6.dp, vertical = 4.dp)
-                                .testTag("live_preview_button_$cardIndex")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.PlayArrow,
-                                contentDescription = "Live Preview",
-                                tint = Color(0xFF10A37F),
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(modifier = Modifier.width(3.dp))
-                            Text(
-                                text = "Preview",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White
-                            )
+                        Box(contentAlignment = Alignment.Center) {
+                            if (isStreaming) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    color = primaryAccent,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = if (canPreviewHtml) Icons.Rounded.Language else Icons.Rounded.Code,
+                                    contentDescription = "Artifact",
+                                    tint = primaryAccent,
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
                         }
                     }
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .clickable(onClick = onCopy)
-                            .padding(horizontal = 6.dp, vertical = 4.dp)
-                            .testTag("copy_code_button_$cardIndex")
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ContentCopy,
-                            contentDescription = "Copy code",
-                            tint = Color(0xFFB3B9C5),
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = "Copy",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFFB3B9C5)
+                            text = artifactTitle,
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                    }
-
-                    IconButton(
-                        onClick = onShare,
-                        modifier = Modifier.size(28.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Share,
-                            contentDescription = "Share code",
-                            tint = Color(0xFFB3B9C5),
-                            modifier = Modifier.size(15.dp)
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = palette.composerBg,
+                                border = BorderStroke(1.dp, palette.borderSubtle)
+                            ) {
+                                Text(
+                                    text = language.uppercase(Locale.US),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                    color = primaryAccent,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                            Text(
+                                text = if (isStreaming) {
+                                    "Writing • $lineCount lines…"
+                                } else {
+                                    "$lineCount lines • Tap to open"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isStreaming) palette.green else palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
-            }
 
-            SelectionContainer {
-                Box(
+                HorizontalDivider(color = palette.borderSubtle)
+
+                // Compact interactive action bar — Preview, Open Canvas, Show/Hide Code, Copy, Share
+                FlowRow(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(14.dp)
+                        .background(palette.composerBg.copy(alpha = 0.72f))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        text = highlighted,
-                        fontFamily = JetBrainsMonoFontFamily,
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp
+                    if (canPreviewHtml) {
+                        ArtifactActionChip(
+                            label = "Preview",
+                            icon = Icons.Rounded.PlayArrow,
+                            accent = palette.green,
+                            emphasized = true,
+                            palette = palette,
+                            onClick = onPreviewHtml,
+                            modifier = Modifier.testTag("live_preview_button_$cardIndex")
+                        )
+                    }
+
+                    if (!isStreaming) {
+                        ArtifactActionChip(
+                            label = "Canvas",
+                            icon = Icons.Rounded.Edit,
+                            accent = Color(0xFF60A5FA),
+                            emphasized = !canPreviewHtml,
+                            palette = palette,
+                            onClick = onOpenCanvas,
+                            modifier = Modifier.testTag("open_canvas_button_$cardIndex")
+                        )
+                    }
+
+                    ArtifactActionChip(
+                        label = if (codeExpanded) "Hide Code" else "Code",
+                        icon = if (codeExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        accent = palette.textSecondary,
+                        emphasized = false,
+                        palette = palette,
+                        onClick = {
+                            userToggledCode = true
+                            codeExpanded = !codeExpanded
+                        },
+                        modifier = Modifier.testTag("toggle_code_button_$cardIndex")
                     )
+
+                    ArtifactActionChip(
+                        label = "Copy",
+                        icon = Icons.Rounded.ContentCopy,
+                        accent = palette.textSecondary,
+                        emphasized = false,
+                        palette = palette,
+                        onClick = onCopy,
+                        modifier = Modifier.testTag("copy_code_button_$cardIndex")
+                    )
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = palette.surfaceHigh,
+                        border = BorderStroke(1.dp, palette.borderSubtle),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onShare)
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Share,
+                                contentDescription = "Share code",
+                                tint = palette.textSecondary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = codeExpanded,
+                    enter = expandVertically(animationSpec = spring()),
+                    exit = shrinkVertically(animationSpec = spring())
+                ) {
+                    Column {
+                        HorizontalDivider(color = palette.borderSubtle)
+                        SelectionContainer {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(palette.codeBg)
+                                    .heightIn(max = 360.dp)
+                                    .verticalScroll(rememberScrollState())
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(14.dp)
+                            ) {
+                                Text(
+                                    text = highlighted,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontSize = 12.5.sp,
+                                    lineHeight = 18.sp
+                                )
+                            }
+                        }
+                    }
                 }
             }
+        }
+    } else {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = palette.codeBg,
+            border = BorderStroke(1.dp, palette.borderSubtle),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.codeHeader)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = language.lowercase(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFFB3B9C5)
+                    )
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (!isStreaming) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clickable(onClick = onOpenCanvas)
+                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                                    .testTag("open_canvas_button_$cardIndex")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Edit,
+                                    contentDescription = "Open in Canvas",
+                                    tint = Color(0xFF60A5FA),
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = "Canvas",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White
+                                )
+                            }
+                        }
+
+                        if (canPreviewHtml) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clickable(onClick = onPreviewHtml)
+                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                                    .testTag("live_preview_button_$cardIndex")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = "Live Preview",
+                                    tint = Color(0xFF10A37F),
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = "Preview",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White
+                                )
+                            }
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clickable(onClick = onCopy)
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                                .testTag("copy_code_button_$cardIndex")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = "Copy code",
+                                tint = Color(0xFFB3B9C5),
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Copy",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFFB3B9C5)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = onShare,
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Share,
+                                contentDescription = "Share code",
+                                tint = Color(0xFFB3B9C5),
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+                }
+
+                SelectionContainer {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(14.dp)
+                    ) {
+                        Text(
+                            text = highlighted,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ArtifactActionChip(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    accent: Color,
+    emphasized: Boolean,
+    palette: OxyPalette,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = if (emphasized) accent.copy(alpha = 0.16f) else palette.surfaceHigh,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (emphasized) accent.copy(alpha = 0.45f) else palette.borderSubtle
+        ),
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (emphasized) accent else palette.textSecondary,
+                modifier = Modifier.size(15.dp)
+            )
+            Spacer(modifier = Modifier.width(5.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontWeight = if (emphasized) FontWeight.SemiBold else FontWeight.Medium
+                ),
+                color = if (emphasized) palette.textPrimary else palette.textSecondary
+            )
         }
     }
 }
@@ -862,11 +1212,16 @@ fun AgentTraceAccordion(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                 }
+                val hasReasoningTrace = steps.any { step ->
+                    step.title.contains("Deep Think", ignoreCase = true) ||
+                        step.title.contains("Reasoning", ignoreCase = true) ||
+                        step.detail.contains("Deep Think", ignoreCase = true)
+                }
                 Text(
-                    text = if (isRunning) {
-                        steps.lastOrNull()?.title ?: "Thinking…"
-                    } else {
-                        "Thought for $durationLabel"
+                    text = when {
+                        isRunning -> steps.lastOrNull()?.title ?: "Thinking…"
+                        hasReasoningTrace -> "Thought for $durationLabel"
+                        else -> "Completed in $durationLabel"
                     },
                     style = MaterialTheme.typography.labelMedium,
                     color = palette.textSecondary,
@@ -1251,10 +1606,10 @@ internal fun sanitizeDuplicateJsDeclarations(html: String): String {
 internal fun buildSafeHtmlPreviewDocument(rawHtml: String): String {
     val sanitized = rawHtml.replace("\u0000", "").take(512_000).trim()
     if (sanitized.isEmpty()) {
-        return "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head><body style=\"font-family:sans-serif;padding:16px;color:#333;\"><p>Empty HTML snippet.</p></body></html>"
+        return "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head><body style=\"margin:0;font-family:sans-serif;padding:16px;background:#090d16;color:#f8fafc;\"><p>Empty HTML snippet.</p></body></html>"
     }
 
-    // First run structural repair (fixes unclosed <style> before <body>, broken external refs, duplicate JS decls)
+    // First run structural repair (fixes unclosed <style> before <body>, unclosed CSS braces, broken external refs, duplicate JS decls)
     val structurallyRepaired = com.example.agent.OxyCodeStudioEngine.repairHtmlDocument(sanitized)
     val cleanedExternalRefs = sanitizeDuplicateJsDeclarations(
         structurallyRepaired
@@ -1262,11 +1617,27 @@ internal fun buildSafeHtmlPreviewDocument(rawHtml: String): String {
             .replace(Regex("""<script[^>]+src=["'][^"']+["'][^>]*>\s*</script>""", RegexOption.IGNORE_CASE), "")
     )
 
-    val hasInlineStyle = cleanedExternalRefs.contains("<style", ignoreCase = true)
+    val styleMatches = Regex("""<style\b[^>]*>([\s\S]*?)</style>""", RegexOption.IGNORE_CASE)
+        .findAll(cleanedExternalRefs)
+        .toList()
+    val hasInlineStyle = styleMatches.isNotEmpty()
+    val inlineStyleLength = styleMatches.sumOf { it.groupValues[1].trim().length }
+
+    // Zero-specificity baseline ensures Chromium NEVER paints invisible #000000 black text over #090D16 dark canvas
+    // when author styles are truncated or omit body text color, while explicit light/dark author CSS still overrides cleanly.
+    val contrastSafetyCss = """
+        <style data-oxy-contrast-base>
+        :where(*) { box-sizing: border-box; }
+        :where(html, body) { margin: 0; padding: 16px; min-height: 100vh; background-color: #090d16; color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+        :where(h1, h2, h3, h4, p, span, div, label, li, td, th) { color: inherit; }
+        :where(button, input, textarea, select) { color: #f8fafc; background: #1e293b; border: 1px solid #334155; border-radius: 10px; }
+        :where(a) { color: #38bdf8; }
+        </style>
+    """.trimIndent()
+
     val fallbackCss = """
         <style data-oxy-fallback>
-        :where(*) { box-sizing: border-box; }
-        :where(html, body) { margin: 0; padding: 16px; min-height: 100vh; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; display: flex; align-items: center; justify-content: center; }
+        :where(html, body) { display: flex; flex-direction: column; align-items: center; justify-content: center; }
         :where(.calculator, .container, .card, main) { width: 100%; max-width: 360px; background: #1e293b; border: 1px solid #334155; border-radius: 18px; padding: 16px; box-shadow: 0 14px 36px rgba(0,0,0,0.4); }
         :where(.calculator) { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
         :where(.calculator input, #display) { grid-column: 1 / -1; width: 100%; padding: 14px 12px; font-size: 1.5rem; text-align: right; border-radius: 12px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; margin-bottom: 6px; }
@@ -1289,11 +1660,34 @@ internal fun buildSafeHtmlPreviewDocument(rawHtml: String): String {
             }
             box.textContent='Error: '+msg;
           }
+          function parseRgbLum(c){
+            var m=c&&c.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?/);
+            if(!m)return null;
+            if(m[4]!==undefined&&parseFloat(m[4])===0)return null;
+            return 0.299*Number(m[1])+0.587*Number(m[2])+0.114*Number(m[3]);
+          }
           window.addEventListener('error',function(e){if(e&&e.message)showErr(e.message);});
           window.addEventListener('unhandledrejection',function(e){if(e&&e.reason){var m=String(e.reason);showErr(m);console.error(m);}});
           function checkBlank(){
             var b=document.body;
             if(!b){console.error('HTML document is missing a <body> section.');return;}
+            var cs=window.getComputedStyle(b);
+            var bgLum=parseRgbLum(cs.backgroundColor);
+            var fgLum=parseRgbLum(cs.color);
+            if((bgLum===null||bgLum<45)&&(fgLum!==null&&fgLum<55)){
+              b.style.color='#f8fafc';
+            }
+            if(bgLum===null||bgLum<45){
+              var nodes=b.querySelectorAll('div,span,p,h1,h2,h3,h4,label,li,td,th,button,input,textarea,select');
+              for(var k=0;k<nodes.length&&k<80;k++){
+                var ncs=window.getComputedStyle(nodes[k]);
+                var nbg=parseRgbLum(ncs.backgroundColor);
+                var nfg=parseRgbLum(ncs.color);
+                if((nbg===null||nbg<45)&&(nfg!==null&&nfg<55)){
+                  nodes[k].style.color='#f8fafc';
+                }
+              }
+            }
             var text=(b.innerText||'').trim();
             var media=b.querySelectorAll('button,input,textarea,select,canvas,svg,img,table,form');
             var hasVisibleMedia=false;
@@ -1301,8 +1695,10 @@ internal fun buildSafeHtmlPreviewDocument(rawHtml: String): String {
               var r=media[i].getBoundingClientRect();
               if(r.width>2&&r.height>2){hasVisibleMedia=true;break;}
             }
-            if(!text&&!hasVisibleMedia){
-              var msg='Preview rendered blank — HTML body is empty or truncated.';
+            if((!text||text.length<=4)&&!hasVisibleMedia){
+              var msg=!text
+                ?'Preview rendered blank — HTML body is empty or truncated.'
+                :'Preview looks incomplete (only "'+text+'" rendered with no interactive UI).';
               showErr(msg);
               console.error(msg);
             }
@@ -1317,30 +1713,49 @@ internal fun buildSafeHtmlPreviewDocument(rawHtml: String): String {
     val isFullDoc = lower.startsWith("<!doctype") || lower.startsWith("<html") ||
         (lower.contains("<html") && lower.contains("<body"))
     if (isFullDoc) {
-        val headInjections = buildString {
+        val headStartInjections = buildString {
             if (!lower.contains("name=\"viewport\"") && !lower.contains("name='viewport'")) {
                 appendLine("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">")
             }
-            if (!hasInlineStyle) {
+            append(contrastSafetyCss)
+        }.trim()
+        val headEndInjections = buildString {
+            if (!hasInlineStyle || inlineStyleLength < 80) {
                 appendLine(fallbackCss)
             }
             append(errorOverlayScript)
         }.trim()
+
+        var doc = cleanedExternalRefs
+        val headOpenMatch = Regex("<head\\b[^>]*>", RegexOption.IGNORE_CASE).find(doc)
+        if (headOpenMatch != null) {
+            val insertPos = headOpenMatch.range.last + 1
+            doc = doc.substring(0, insertPos) + "\n$headStartInjections\n" + doc.substring(insertPos)
+            return when {
+                doc.contains("</head>", ignoreCase = true) ->
+                    com.example.agent.OxyCodeStudioEngine.insertBeforeFirstTag(
+                        doc,
+                        Regex("</head>", RegexOption.IGNORE_CASE),
+                        "$headEndInjections\n"
+                    )
+                doc.contains("<body", ignoreCase = true) ->
+                    com.example.agent.OxyCodeStudioEngine.insertBeforeFirstTag(
+                        doc,
+                        Regex("<body", RegexOption.IGNORE_CASE),
+                        "$headEndInjections\n"
+                    )
+                else -> "$doc\n$headEndInjections"
+            }
+        }
+        val combinedInjections = "$headStartInjections\n$headEndInjections"
         return when {
-            cleanedExternalRefs.contains("</head>", ignoreCase = true) ->
+            doc.contains("<body", ignoreCase = true) ->
                 com.example.agent.OxyCodeStudioEngine.insertBeforeFirstTag(
-                    cleanedExternalRefs,
-                    Regex("</head>", RegexOption.IGNORE_CASE),
-                    "$headInjections\n"
-                )
-            cleanedExternalRefs.contains("<body", ignoreCase = true) ->
-                com.example.agent.OxyCodeStudioEngine.insertBeforeFirstTag(
-                    cleanedExternalRefs,
+                    doc,
                     Regex("<body", RegexOption.IGNORE_CASE),
-                    "<head>\n$headInjections\n</head>\n"
+                    "<head>\n$combinedInjections\n</head>\n"
                 )
-            else ->
-                "$headInjections\n$cleanedExternalRefs"
+            else -> "$combinedInjections\n$doc"
         }
     }
     return """
@@ -1349,6 +1764,7 @@ internal fun buildSafeHtmlPreviewDocument(rawHtml: String): String {
         <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        $contrastSafetyCss
         $fallbackCss
         <style>
         svg { max-width: 100%; height: auto; display: block; }
@@ -1461,7 +1877,7 @@ fun LiveHtmlPreviewSheet(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .background(if (renderCrashed || showSourceFallback) palette.bg else Color.White)
+                    .background(if (renderCrashed || showSourceFallback) palette.bg else Color(0xFF090D16))
             ) {
                 when {
                     showSourceFallback -> {

@@ -60,8 +60,31 @@ object OxyDiffPatchEngine {
     private val SIMPLE_GREETINGS = setOf(
         "hi", "hii", "hiii", "hello", "hey", "heyy", "namaste", "yo",
         "sup", "wassup", "good morning", "good evening", "good afternoon", "good night",
-        "ok", "okay", "thanks", "thank you", "bye", "hola", "haan", "thik hai",
-        "nice", "cool", "awesome", "great", "fine", "all good"
+        "ok", "okay", "okie", "oki", "k", "kk", "thanks", "thank you", "thank u", "thx", "ty", "tysm",
+        "got it", "gotcha", "noted", "understood", "makes sense", "sounds good",
+        "alright", "aight", "sure", "yup", "yep", "yeah", "yea", "np", "no problem",
+        "bye", "hola", "haan", "han", "ji", "theek", "theek hai", "thik hai", "sahi",
+        "accha", "achha", "acha", "shukriya", "dhanyavad",
+        "nice", "cool", "awesome", "great", "fine", "good", "done", "perfect", "sweet", "all good"
+    )
+
+    private val MULTI_WORD_ACKS = setOf(
+        "got it", "good morning", "good evening", "good afternoon", "good night",
+        "thank you", "thank u", "makes sense", "sounds good", "no problem",
+        "all good", "thik hai", "theek hai", "ok thanks", "okay thanks",
+        "ok thank you", "okay thank you", "cool thanks", "great thanks",
+        "ok got it", "okay got it", "got it thanks", "alright thanks", "ok cool",
+        "okay cool", "ok nice", "yes thanks", "yeah thanks", "sure thanks",
+        "oh ok", "oh okay", "ah ok", "ah okay", "k thanks"
+    )
+
+    private val NON_ACK_ACTION_TERMS = setOf(
+        "code", "html", "css", "js", "javascript", "kotlin", "python", "java", "sql",
+        "app", "website", "webpage", "ui", "component", "file", "script", "function",
+        "build", "create", "make", "write", "edit", "fix", "debug", "patch", "repair",
+        "update", "change", "continue", "resume", "explain", "what", "why", "who",
+        "where", "when", "which", "search", "find", "calculate", "solve", "translate",
+        "summarize", "compare", "list"
     )
 
     private val CASUAL_SMALL_TALK_PHRASES = listOf(
@@ -77,14 +100,17 @@ object OxyDiffPatchEngine {
             .replace(Regex("\\s+"), " ")
             .trim()
         if (cleaned.isEmpty()) return false
-        if (cleaned in SIMPLE_GREETINGS) return true
-        val words = cleaned.split(" ")
-        if (words.size <= 3 && words.firstOrNull() in SIMPLE_GREETINGS) return true
+        if (cleaned in SIMPLE_GREETINGS || cleaned in MULTI_WORD_ACKS) return true
+        val words = cleaned.split(" ").filter { it.isNotBlank() }
+        if (words.any { it in NON_ACK_ACTION_TERMS }) return false
+        if (words.size <= 4 && words.all { it in SIMPLE_GREETINGS || it in setOf("bro", "dude", "yaar", "mate", "man", "boss", "oxy", "a", "lot", "very", "much", "so") }) {
+            return true
+        }
         if (words.size <= 7 && CASUAL_SMALL_TALK_PHRASES.any { cleaned.contains(it) }) return true
         return false
     }
 
-    private val FLEXIBLE_FENCE_REGEX = Regex("```[ \\t]*([A-Za-z0-9_+\\-#.]*)[ \\t]*\\r?\\n([\\s\\S]*?)```")
+    private val FLEXIBLE_FENCE_REGEX = Regex("```[ \\t]*([A-Za-z0-9_+\\-#.]*)([ \\t]+[^\\r\\n]*)?[ \\t]*\\r?\\n([\\s\\S]*?)```")
 
     fun findLatestCodeArtifact(history: List<ChatMessage>): ExtractedCodeArtifact? {
         // Only look at the most recent 2 assistant messages so stale code from much earlier
@@ -95,7 +121,7 @@ object OxyDiffPatchEngine {
             val matches = FLEXIBLE_FENCE_REGEX.findAll(activeContent).toList()
             for (match in matches.asReversed()) {
                 val lang = match.groupValues[1].trim().ifBlank { "text" }.lowercase(Locale.US)
-                val code = match.groupValues[2].trimEnd()
+                val code = match.groupValues[3].trimEnd()
                 if (lang in setOf("diff", "patch", "oxy-patch", "search-replace")) continue
                 if (code.lines().size >= 3 || code.length >= 40) {
                     return ExtractedCodeArtifact(
@@ -169,7 +195,7 @@ object OxyDiffPatchEngine {
             "(?:LANGUAGE:\\s*([A-Za-z0-9_+\\-#.]*)\\s*\\n)?<{5,7}\\s*SEARCH\\s*\\n([\\s\\S]*?)\\n={5,7}\\s*\\n([\\s\\S]*?)\\n>{5,7}\\s*REPLACE",
             RegexOption.IGNORE_CASE
         )
-        val fencedRegex = Regex("```[ \\t]*([A-Za-z0-9_+\\-#.]*)[ \\t]*\\r?\\n([\\s\\S]*?)(?:```|$)")
+        val fencedRegex = Regex("```[ \\t]*([A-Za-z0-9_+\\-#.]*)(?:[ \\t]+[^\\r\\n]*)?[ \\t]*\\r?\\n([\\s\\S]*?)(?:```|$)")
         var blockIndex = 0
         for (fence in fencedRegex.findAll(markdown)) {
             val lang = fence.groupValues[1].trim().lowercase(Locale.US)
@@ -414,11 +440,12 @@ object OxyDiffPatchEngine {
 
         for (match in orderedMatches) {
             val lang = match.groupValues[1].trim()
+            val headerAttrs = match.groupValues[2]
             if (lang.lowercase(Locale.US) in setOf("diff", "patch", "oxy-patch")) continue
-            val blockCode = match.groupValues[2].trimEnd()
+            val blockCode = match.groupValues[3].trimEnd()
             val patched = applyPatchToCode(blockCode, patch)
             if (patched != null) {
-                val rebuiltFence = "```$lang\n$patched\n```"
+                val rebuiltFence = "```$lang$headerAttrs\n$patched\n```"
                 val updatedContent = targetMessageContent.replaceRange(match.range, rebuiltFence)
                 return PatchApplyResult.Success(
                     updatedMessageContent = updatedContent,
@@ -452,9 +479,10 @@ object OxyDiffPatchEngine {
         val cleanNew = newCode.replace("\r\n", "\n").trimEnd()
         for (match in FLEXIBLE_FENCE_REGEX.findAll(messageContent)) {
             val lang = match.groupValues[1].trim()
-            val body = match.groupValues[2].replace("\r\n", "\n").trimEnd()
+            val headerAttrs = match.groupValues[2]
+            val body = match.groupValues[3].replace("\r\n", "\n").trimEnd()
             if (body == cleanOld) {
-                return messageContent.replaceRange(match.range, "```$lang\n$cleanNew\n```")
+                return messageContent.replaceRange(match.range, "```$lang$headerAttrs\n$cleanNew\n```")
             }
         }
         return if (messageContent.contains(cleanOld)) {

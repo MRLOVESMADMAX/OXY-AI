@@ -123,7 +123,7 @@ fun ModelTuningSection(
                             .testTag("context_preset_${preset / 1024}k")
                     ) {
                         Text(
-                            text = if (preset == OxySettings.DEFAULT_CONTEXT_LENGTH) "4K (Default)" else "${preset / 1024}K",
+                            text = if (preset == OxySettings.MAX_CONTEXT_LENGTH) "32K (Max)" else "${preset / 1024}K",
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                             color = if (selected) palette.onAccentCta else palette.textPrimary,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
@@ -149,7 +149,7 @@ fun ModelTuningSection(
             )
 
             Text(
-                text = "4K KV cache is active by default for fast offline responses. Lower to 1K–2K on 4GB RAM devices or bump to 8K–16K on 8GB+ phones.",
+                text = "Maximum 32K local KV (auto-scaled to RAM) & full 1M context online. Lower to 1K–4K offline only if low RAM.",
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.textSecondary
             )
@@ -192,7 +192,8 @@ fun ModelTuningSection(
             Slider(
                 value = settings.maxTokens.toFloat(),
                 onValueChange = { raw ->
-                    val snapped = ((raw / 256f).roundToInt() * 256)
+                    val step = if (raw <= 4096f) 256f else 2048f
+                    val snapped = ((raw / step).roundToInt() * step.toInt())
                         .coerceIn(OxySettings.MIN_OUTPUT_TOKENS, OxySettings.MAX_OUTPUT_TOKENS)
                     onUpdateMaxTokens(snapped)
                 },

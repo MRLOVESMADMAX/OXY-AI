@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -54,6 +55,9 @@ object OxyBackgroundTaskRuntime {
     var activeSideBrainJob: Job? = null
 
     @Volatile
+    var lastActiveConversationId: String? = null
+
+    @Volatile
     private var sharedRunner: OxyOnDeviceRunner? = null
 
     @Volatile
@@ -66,7 +70,7 @@ object OxyBackgroundTaskRuntime {
     private var activeTaskTitle: String = "OXY is working…"
 
     @Volatile
-    private var activeTaskDetail: String = "Running offline AI task in background"
+    private var activeTaskDetail: String = "Running AI task in background"
 
     @Volatile
     private var lastNotificationUpdateMs = AtomicLong(0L)
@@ -267,6 +271,7 @@ object OxyBackgroundTaskRuntime {
  */
 class OxyBackgroundTaskService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -321,13 +326,29 @@ class OxyBackgroundTaskService : Service() {
     }
 
     private fun acquireSafetyWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        runCatching {
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "oxy:ai_background_task").apply {
-                setReferenceCounted(false)
-                // Safety cap of 10 minutes so battery can never be drained indefinitely
-                acquire(10L * 60L * 1000L)
+        if (wakeLock?.isHeld != true) {
+            runCatching {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return@runCatching
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "oxy:ai_background_task").apply {
+                    setReferenceCounted(false)
+                    // Safety cap of 10 minutes so battery can never be drained indefinitely
+                    acquire(10L * 60L * 1000L)
+                }
+            }
+        }
+        if (wifiLock?.isHeld != true) {
+            runCatching {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return@runCatching
+                @Suppress("DEPRECATION")
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "oxy:ai_background_wifi").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
             }
         }
     }
@@ -339,6 +360,12 @@ class OxyBackgroundTaskService : Service() {
             }
         }
         wakeLock = null
+        runCatching {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+            }
+        }
+        wifiLock = null
     }
 
     private fun stopSelfCleanly() {

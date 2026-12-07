@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
@@ -50,6 +51,12 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         OxyBackgroundTaskRuntime.setAppInForeground(false)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        configureAppCheck(this, intent)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
